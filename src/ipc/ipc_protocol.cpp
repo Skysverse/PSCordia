@@ -76,6 +76,7 @@ nlohmann::json makeEventStateSnapshot(const DaemonStateSnapshot& s) {
         {"dave_active", s.daveActive},
         {"is_embedded", s.isEmbedded},
         {"daemon_version", s.daemonVersion},
+        {"daemon_instance_id", s.daemonInstanceId},
         {"mic_muted", s.micMuted},
         {"mic_rms", s.micRms},
         {"rx_rms", s.rxRms},
@@ -301,6 +302,7 @@ DaemonStateSnapshot parseStateSnapshot(const nlohmann::json& j) {
         s.daemonVersionFieldState = DaemonVersionFieldState::InvalidType;
         s.daemonVersion.clear();
     }
+    s.daemonInstanceId = jsonStringOrEmpty(j, "daemon_instance_id");
     s.micMuted = jsonBoolOr(j, "mic_muted", false);
     s.micRms = j.value("mic_rms", 0.0f);
     s.rxRms = j.value("rx_rms", 0.0f);

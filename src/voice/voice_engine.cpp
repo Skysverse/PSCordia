@@ -1637,12 +1637,14 @@ void VoiceEngine::mediaLoop() {
     bool noiseFloorInit = false;
     int64_t nextMixMs = nowSystemMs() + 20;
     int64_t lastTxDiagMs = nowSystemMs();
+    int64_t lastTxDiagPollMs = lastTxDiagMs;
     uint64_t txDiagRingPops = 0;
     uint64_t txDiagVadFrames = 0;
     uint64_t txDiagOpusEnc = 0;
-    uint64_t txDiagSentPkts = 0;
+    uint64_t txDiagVoiceSent = 0;
+    uint64_t txDiagSilenceSent = 0;
     bool lastCapStale = false;
-    uint32_t lastCapFailStreak = 0;
+    bool lastCapBlocked = false;
 
     while (running_.load(std::memory_order_relaxed)) {
         receiveAndDecodeUdp();
@@ -1720,12 +1722,12 @@ void VoiceEngine::mediaLoop() {
                 if (encBytes > 0) {
                     ++txDiagOpusEnc;
                     if (encryptAndSendAudio(opusOut, static_cast<size_t>(encBytes))) {
-                        ++txDiagSentPkts;
+                        ++txDiagVoiceSent;
                     }
                 }
             } else if (silenceFramesRemaining > 0) {
                 if (encryptAndSendAudio(kOpusSilence, sizeof(kOpusSilence))) {
-                    ++txDiagSentPkts;
+                    ++txDiagSilenceSent;
                 }
                 --silenceFramesRemaining;
                 if (silenceFramesRemaining == 0) {
@@ -1738,19 +1740,26 @@ void VoiceEngine::mediaLoop() {
         }
 
         // Throttled TX / libSceAudioIn diagnostic telemetry (FW 13.50 / 14.02 triage; no PII or audio).
-        if (nowMs < lastTxDiagMs || (nowMs - lastTxDiagMs) >= 5000) {
-            const Ps4Audio::CaptureDiag cd = audio_.captureDiag();
-            const bool stateChanged = (cd.stale != lastCapStale) ||
-                                      ((cd.failStreak > 0) != (lastCapFailStreak > 0));
-            if (stateChanged || (nowMs - lastTxDiagMs) >= 5000) {
+        // Poll every 250ms so transient errors are latched and emitted rate-limited (1s transition / 5s summary).
+        if (nowMs < lastTxDiagMs || nowMs < lastTxDiagPollMs || (nowMs - lastTxDiagPollMs) >= 250) {
+            lastTxDiagPollMs = nowMs;
+            const Ps4Audio::CaptureDiag peek = audio_.captureDiag();
+            const bool transition = (peek.stale != lastCapStale) ||
+                                    (peek.blockedInCall != lastCapBlocked) ||
+                                    (peek.winErrCount > 0u);
+            const bool timeReset = (nowMs < lastTxDiagMs);
+            const bool periodicDue = timeReset || ((nowMs - lastTxDiagMs) >= 5000);
+            const bool transitionDue = transition && (timeReset || (nowMs - lastTxDiagMs) >= 1000);
+            if (periodicDue || transitionDue) {
+                const Ps4Audio::CaptureDiag cd = audio_.consumeCaptureDiagWindow();
                 lastTxDiagMs = nowMs;
                 lastCapStale = cd.stale;
-                lastCapFailStreak = cd.failStreak;
-                char tbuf[288];
+                lastCapBlocked = cd.blockedInCall;
+                char tbuf[360];
                 std::snprintf(
                     tbuf,
                     sizeof(tbuf),
-                    "TXDIAG micOpen=%d thr=%d stale=%d blk=%d rc=0x%08X fail=%u ok=%llu/%llu drop=%llu sr=%u preRms=%.4f rms=%.4f mute=%d pop=%llu vad=%llu enc=%llu tx=%llu",
+                    "TXDIAG micOpen=%d thr=%d stale=%d blk=%d rc=0x%08X fail=%u ok=%llu/%llu drop=%llu sr=%u preRms=%.4f rms=%.4f mute=%d pop=%llu vad=%llu enc=%llu txV=%llu txS=%llu winErr=%llu winRc=0x%08X winMaxFail=%u winMaxUs=%llu",
                     cd.micOpen ? 1 : 0,
                     cd.captureThreadRunning ? 1 : 0,
                     cd.stale ? 1 : 0,
@@ -1767,12 +1776,18 @@ void VoiceEngine::mediaLoop() {
                     static_cast<unsigned long long>(txDiagRingPops),
                     static_cast<unsigned long long>(txDiagVadFrames),
                     static_cast<unsigned long long>(txDiagOpusEnc),
-                    static_cast<unsigned long long>(txDiagSentPkts));
+                    static_cast<unsigned long long>(txDiagVoiceSent),
+                    static_cast<unsigned long long>(txDiagSilenceSent),
+                    static_cast<unsigned long long>(cd.winErrCount),
+                    static_cast<unsigned>(cd.winLastErrRc),
+                    cd.winMaxFailStreak,
+                    static_cast<unsigned long long>(cd.winMaxCallUs));
                 PSC_LOG_INFO("VOICE", tbuf);
                 txDiagRingPops = 0;
                 txDiagVadFrames = 0;
                 txDiagOpusEnc = 0;
-                txDiagSentPkts = 0;
+                txDiagVoiceSent = 0;
+                txDiagSilenceSent = 0;
             }
         }
 

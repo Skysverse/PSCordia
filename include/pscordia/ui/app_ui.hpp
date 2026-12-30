@@ -29,6 +29,8 @@ struct UiViewState {
     bool confirmDowngradeArmed = false;
     bool hasValidSnapshot = false;
     bool installPendingRestart = false;
+    bool installedDuringThisUiRun = false;
+    std::string installedOnInstanceId;
     std::string installedReceiptVersion;
     DaemonStateSnapshot snapshot;
     UiPane activePane = UiPane::Guilds;

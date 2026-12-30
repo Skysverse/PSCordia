@@ -254,6 +254,8 @@ int main(int /*argc*/, char* /*argv*/[]) {
             }
             if (finishedOk) {
                 view.installPendingRestart = true;
+                view.installedDuringThisUiRun = true;
+                view.installedOnInstanceId = view.snapshot.daemonInstanceId;
                 view.daemonOutdated = false;
                 view.confirmDowngradeArmed = false;
                 view.installedReceiptVersion = readInstalledDaemonReceiptVersion();
@@ -329,13 +331,29 @@ int main(int /*argc*/, char* /*argv*/[]) {
             if (evName == "state_snapshot") {
                 DaemonStateSnapshot parsedSnap;
                 if (ipc::parseStateSnapshotSafe(ipcEv, parsedSnap)) {
+                    const std::string prevVer = view.snapshot.daemonVersion;
+                    const std::string prevInstId = view.snapshot.daemonInstanceId;
                     view.snapshot = std::move(parsedSnap);
                     view.hasValidSnapshot = true;
+                    if (view.snapshot.daemonVersion != prevVer || view.snapshot.daemonInstanceId != prevInstId) {
+                        view.confirmDowngradeArmed = false;
+                    }
                     view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning() && !view.snapshot.isEmbedded;
                     const DaemonVersionRelation verRel =
                         ipc::compareDaemonVersion(view.snapshot, kDaemonBuildVersion);
                     if (view.daemonIsExternal) {
-                        if (verRel == DaemonVersionRelation::Same || verRel == DaemonVersionRelation::Newer) {
+                        if (view.installedDuringThisUiRun) {
+                            // Keep pending restart across Same/Newer snapshots from the SAME running daemon instance (UPD-2).
+                            const bool differentInstance =
+                                !view.snapshot.daemonInstanceId.empty() &&
+                                !view.installedOnInstanceId.empty() &&
+                                view.snapshot.daemonInstanceId != view.installedOnInstanceId;
+                            if (differentInstance) {
+                                view.installPendingRestart = false;
+                                view.installedDuringThisUiRun = false;
+                                view.installedOnInstanceId.clear();
+                            }
+                        } else if (verRel == DaemonVersionRelation::Same || verRel == DaemonVersionRelation::Newer) {
                             view.installPendingRestart = false;
                         } else if (!view.installedReceiptVersion.empty() &&
                                    view.installedReceiptVersion == kDaemonBuildVersion &&
@@ -788,6 +806,11 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             view.settingsNotice = view.uiSpanish
                                 ? "Ya actualizado — reinicia la PS4 para aplicar el nuevo daemon."
                                 : "Already updated — restart your PS4 to apply the new daemon.";
+                        } else if (view.daemonConnected && !view.hasValidSnapshot && !embeddedDaemon.isRunning()) {
+                            // Wait for identity snapshot before writing over an unknown external daemon version (UPD-1).
+                            view.settingsNotice = view.uiSpanish
+                                ? "Comprobando version del daemon... Espera un momento."
+                                : "Checking daemon version... Please wait.";
                         } else if (view.daemonNewer && !view.confirmDowngradeArmed) {
                             view.confirmDowngradeArmed = true;
                             view.settingsNotice = view.uiSpanish

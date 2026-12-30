@@ -36,6 +36,7 @@ struct DaemonStateSnapshot {
     bool daveActive = false;
     bool isEmbedded = false;
     std::string daemonVersion;
+    std::string daemonInstanceId;
     DaemonVersionFieldState daemonVersionFieldState = DaemonVersionFieldState::Missing;
     bool micMuted = false;
     float micRms = 0.0f;

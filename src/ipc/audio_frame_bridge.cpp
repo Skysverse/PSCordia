@@ -782,11 +782,9 @@ void AudioFrameClient::runLoop() {
         int rcvBuf = 8192;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
-        // Clear stale pre-connection PCM before anchoring the new PSAF generation (REL-1).
-        audio->clearPlaybackRing();
-        const uint64_t sessionBaseFrames = audio->playbackFramesPlayed();
-        const uint64_t sessionBaseDiscards = audio->playbackDroppedFrames();
-        uint64_t lastFrames = sessionBaseFrames;
+        // Tag this TCP connection with an isolated generation inside Ps4Audio (REL-1).
+        const uint64_t relayGen = audio->beginRelaySession();
+        uint64_t lastFrames = 0;
         uint64_t lastProgress = audio->playbackProgress();
         uint64_t lastLiveness = audio->playbackLiveness();
         bool receivedPcmSinceAck = false;
@@ -797,6 +795,7 @@ void AudioFrameClient::runLoop() {
         uint64_t firstPsafUs = 0;
         bool serverClosedConn = false;
         if (!sendAckPacket(fd, kAudioAckIdleMagic, static_cast<uint32_t>(lastLiveness))) {
+            audio->endRelaySession(relayGen);
             close(fd);
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             continue;
@@ -819,7 +818,7 @@ void AudioFrameClient::runLoop() {
             if (!audio || !audio->isRelayEligible()) {
                 break;
             }
-            if (!useLegacyPsak && audio->playbackDroppedFrames() != sessionBaseDiscards) {
+            if (!useLegacyPsak && audio->relaySessionDroppedFrames(relayGen) > 0) {
                 // Backlog was discarded; reconnect cleanly so discarded frames are never reported as played (REL-1).
                 break;
             }
@@ -876,7 +875,7 @@ void AudioFrameClient::runLoop() {
                         if (n > 0) {
                             bodyGot += static_cast<size_t>(n);
                             if (bodyGot == bodyBytesExpected) {
-                                if (!audio->writeRawStereoSamples(pcmBuf.data(), pcmBuf.size())) {
+                                if (!audio->writeRelayStereoSamples(relayGen, pcmBuf.data(), pcmBuf.size())) {
                                     fatal = true;
                                     break;
                                 }
@@ -915,7 +914,7 @@ void AudioFrameClient::runLoop() {
                 (curUs - firstPsafUs) >= 200000ULL) {
                 psafConfirmed = true;
             }
-            const uint64_t frames = audio->playbackFramesPlayed();
+            const uint64_t frames = audio->relaySessionFramesPlayed(relayGen);
             const uint64_t progress = audio->playbackProgress();
             const uint64_t liveness = audio->playbackLiveness();
             const bool activeAdvanced = useLegacyPsak ? (progress != lastProgress) : (frames != lastFrames);
@@ -932,7 +931,7 @@ void AudioFrameClient::runLoop() {
                     sentFirstPsaf = true;
                     firstPsafUs = curUs;
                 }
-                return sendAckPacket(fd, kAudioAckFramesMagic, static_cast<uint32_t>(frames - sessionBaseFrames));
+                return sendAckPacket(fd, kAudioAckFramesMagic, static_cast<uint32_t>(frames));
             };
 
             if (receivedPcmSinceAck && activeAdvanced) {
@@ -968,6 +967,9 @@ void AudioFrameClient::runLoop() {
             }
         }
 
+        if (Ps4Audio* endAud = targetAudio_.load(std::memory_order_relaxed)) {
+            endAud->endRelaySession(relayGen);
+        }
         connected_.store(false, std::memory_order_relaxed);
         close(fd);
 

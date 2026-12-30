@@ -70,8 +70,7 @@ bool containsMissingHint(const std::string& reply) {
     return low.find("not found") != std::string::npos ||
            low.find("no such") != std::string::npos ||
            low.find("does not exist") != std::string::npos ||
-           low.find("cannot find") != std::string::npos ||
-           low.find("failed to open") != std::string::npos;
+           low.find("cannot find") != std::string::npos;
 }
 
 uint64_t fnv1aInit() {
@@ -109,13 +108,17 @@ bool applyRemainingSocketTimeout(int fd, int64_t deadlineMs, int maxTimeoutMs) {
         if (remMs <= 0) {
             return false;
         }
-        timeoutMs = static_cast<int>(std::max<int64_t>(100LL, std::min<int64_t>(remMs, maxTimeoutMs)));
+        timeoutMs = static_cast<int>(std::max<int64_t>(1LL, std::min<int64_t>(remMs, maxTimeoutMs)));
     }
     timeval tv {};
     tv.tv_sec = timeoutMs / 1000;
     tv.tv_usec = (timeoutMs % 1000) * 1000;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+        return false;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+        return false;
+    }
     return true;
 }
 
@@ -129,7 +132,7 @@ int connectLoopback(uint16_t port, int maxTimeoutMs, int64_t deadlineMs) {
         if (remMs <= 0) {
             return -1;
         }
-        timeoutMs = static_cast<int>(std::max<int64_t>(100LL, std::min<int64_t>(remMs, maxTimeoutMs)));
+        timeoutMs = static_cast<int>(std::max<int64_t>(1LL, std::min<int64_t>(remMs, maxTimeoutMs)));
     }
 
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -635,6 +638,10 @@ struct StagedSwap {
     std::string bakPath;
     size_t expectedSize = 0;
     uint64_t expectedHash = 0;
+    bool checkOriginHash = false;
+    size_t originExpectedSize = 0;
+    uint64_t originExpectedHash = 0;
+    bool verifyFinalHash = false;
     bool hadOriginal = false;
     size_t origSize = 0;
     bool hadPreExistingBak = false;
@@ -644,6 +651,7 @@ struct StagedSwap {
     bool promoted = false;
     bool promoteRejected = false;
     bool promoteUncertain = false;
+    bool restoredFromBak = false;
 };
 
 }  // namespace
@@ -885,6 +893,10 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
 
     std::string mergedIni;
     bool updatePluginsIni = false;
+    bool iniOriginFromBackupOnly = false;
+    bool iniHadOrigin = false;
+    size_t iniOriginSize = 0;
+    uint64_t iniOriginHash = 0;
     if (hasPlugin) {
         const std::string pluginRoot = parentDirOf(spec.remotePluginDir);
         if (!pluginRoot.empty()) {
@@ -894,23 +906,58 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
             (void)sendFtpCmd(ctrlFd, "MKD " + spec.remotePluginDir, code, reply, deadlineMs);
         }
 
-        // Strictly read existing plugins.ini BEFORE touching any file (FTP-1 / FTP-3).
-        const FtpDownloadResult iniDl = downloadFileViaFtpStrict(
-            ctrlFd, spec.remotePluginsIni, kMaxPluginsIniBytes, deadlineMs);
-        if (iniDl.status == FtpDownloadStatus::Error) {
+        // Resolve plugins.ini origin from BOTH active file and recoverable backup BEFORE merging (FTP-1).
+        const std::string iniBakPath = spec.remotePluginsIni + ".psc_bak";
+        size_t iniSz = 0;
+        size_t iniBakSz = 0;
+        const RemoteProbeState iniState = ftpProbeRemote3(ctrlFd, spec.remotePluginsIni, iniSz, deadlineMs);
+        if (iniState == RemoteProbeState::Indeterminate) {
             return failBeforeSwap(spanish
-                ? ("No se pudo leer plugins.ini de forma segura: " + iniDl.error)
-                : ("Could not safely read plugins.ini: " + iniDl.error));
+                ? "Estado ambiguo de plugins.ini; instalacion cancelada sin cambios."
+                : "Indeterminate plugins.ini state; install aborted without mutation.");
         }
-        const std::string existingIni =
-            (iniDl.status == FtpDownloadStatus::Complete) ? iniDl.data : "";
+        const RemoteProbeState iniBakState = ftpProbeRemote3(ctrlFd, iniBakPath, iniBakSz, deadlineMs);
+        if (iniBakState == RemoteProbeState::Indeterminate) {
+            return failBeforeSwap(spanish
+                ? "Estado ambiguo de plugins.ini.psc_bak; instalacion cancelada sin cambios."
+                : "Indeterminate plugins.ini.psc_bak state; install aborted without mutation.");
+        }
+
+        std::string existingIni;
+        if (iniState == RemoteProbeState::Present) {
+            const FtpDownloadResult iniDl = downloadFileViaFtpStrict(
+                ctrlFd, spec.remotePluginsIni, kMaxPluginsIniBytes, deadlineMs);
+            if (iniDl.status != FtpDownloadStatus::Complete) {
+                return failBeforeSwap(spanish
+                    ? ("No se pudo leer plugins.ini de forma segura: " + iniDl.error)
+                    : ("Could not safely read plugins.ini: " + iniDl.error));
+            }
+            existingIni = iniDl.data;
+            iniHadOrigin = true;
+            iniOriginSize = existingIni.size();
+            iniOriginHash = fnv1aUpdate(fnv1aInit(), existingIni.data(), existingIni.size());
+        } else if (iniBakState == RemoteProbeState::Present) {
+            const FtpDownloadResult bakDl = downloadFileViaFtpStrict(
+                ctrlFd, iniBakPath, kMaxPluginsIniBytes, deadlineMs);
+            if (bakDl.status != FtpDownloadStatus::Complete) {
+                return failBeforeSwap(spanish
+                    ? ("No se pudo leer plugins.ini.psc_bak de forma segura: " + bakDl.error)
+                    : ("Could not safely read plugins.ini.psc_bak: " + bakDl.error));
+            }
+            existingIni = bakDl.data;
+            iniHadOrigin = true;
+            iniOriginFromBackupOnly = true;
+            iniOriginSize = existingIni.size();
+            iniOriginHash = fnv1aUpdate(fnv1aInit(), existingIni.data(), existingIni.size());
+        }
+
         mergedIni = mergeGoldHenPluginsIni(existingIni, spec.remotePluginBin);
         if (mergedIni.size() > kMaxPluginsIniBytes) {
             return failBeforeSwap(spanish
                 ? "plugins.ini excederia el limite de 64 KiB; instalacion cancelada."
                 : "Merged plugins.ini would exceed 64 KiB limit; install aborted.");
         }
-        updatePluginsIni = (iniDl.status == FtpDownloadStatus::MissingConfirmed) || (mergedIni != existingIni);
+        updatePluginsIni = (!iniHadOrigin) || (mergedIni != existingIni);
 
         swaps.push_back(StagedSwap{
             spec.remotePluginBin, spec.remotePluginBin + tmpSuffix, spec.remotePluginBin + ".psc_bak", pluginSize
@@ -920,9 +967,16 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
             return failBeforeSwap(upErr);
         }
         if (updatePluginsIni) {
-            swaps.push_back(StagedSwap{
-                spec.remotePluginsIni, spec.remotePluginsIni + tmpSuffix, spec.remotePluginsIni + ".psc_bak", mergedIni.size()
-            });
+            StagedSwap iniSwap;
+            iniSwap.target = spec.remotePluginsIni;
+            iniSwap.tmpPath = spec.remotePluginsIni + tmpSuffix;
+            iniSwap.bakPath = iniBakPath;
+            iniSwap.expectedSize = mergedIni.size();
+            iniSwap.checkOriginHash = iniHadOrigin;
+            iniSwap.originExpectedSize = iniOriginSize;
+            iniSwap.originExpectedHash = iniOriginHash;
+            iniSwap.verifyFinalHash = true;
+            swaps.push_back(std::move(iniSwap));
             if (!uploadMemoryViaFtp(ctrlFd, mergedIni, swaps.back().tmpPath, deadlineMs, swaps.back().expectedHash, upErr)) {
                 return failBeforeSwap(upErr);
             }
@@ -960,6 +1014,36 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
         sw.preBakSize = bakSz;
     }
 
+    auto verifyRemoteFileHash = [&](const std::string& path,
+                                    size_t expectedSz,
+                                    uint64_t expectedH) -> bool {
+        if (expectedSz > kMaxPluginsIniBytes) {
+            return false;
+        }
+        const FtpDownloadResult dl = downloadFileViaFtpStrict(ctrlFd, path, kMaxPluginsIniBytes, deadlineMs);
+        if (dl.status != FtpDownloadStatus::Complete || dl.data.size() != expectedSz) {
+            return false;
+        }
+        const uint64_t h = fnv1aUpdate(fnv1aInit(), dl.data.data(), dl.data.size());
+        return h == expectedH;
+    };
+
+    // Verify plugins.ini origin has NOT changed between initial read and swap (FTP-1).
+    for (const auto& sw : swaps) {
+        if (!sw.checkOriginHash) {
+            continue;
+        }
+        if (sw.hadOriginal) {
+            if (!verifyRemoteFileHash(sw.target, sw.originExpectedSize, sw.originExpectedHash)) {
+                return failBeforeSwap("Origin file changed before promote for " + sw.target);
+            }
+        } else if (sw.hadPreExistingBak) {
+            if (!verifyRemoteFileHash(sw.bakPath, sw.originExpectedSize, sw.originExpectedHash)) {
+                return failBeforeSwap("Origin backup changed before promote for " + sw.bakPath);
+            }
+        }
+    }
+
     // If a prior interrupted install left a backup without a target, restore it BEFORE mutating any other file.
     for (auto& sw : swaps) {
         if (!sw.hadOriginal && sw.hadPreExistingBak) {
@@ -969,6 +1053,16 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
             sw.hadOriginal = true;
             sw.origSize = sw.preBakSize;
             sw.hadPreExistingBak = false;
+        }
+    }
+    if (hasPlugin && iniOriginFromBackupOnly && !updatePluginsIni) {
+        // Backup already contained our plugin entry while active plugins.ini was missing: restore it safely.
+        const std::string iniBakPath = spec.remotePluginsIni + ".psc_bak";
+        if (!verifyRemoteFileHash(iniBakPath, iniOriginSize, iniOriginHash)) {
+            return failBeforeSwap("plugins.ini.psc_bak changed before restore");
+        }
+        if (ftpRenameDetailed(ctrlFd, iniBakPath, spec.remotePluginsIni, deadlineMs) != FtpRenameOutcome::Success) {
+            return failBeforeSwap("Could not restore plugins.ini.psc_bak to plugins.ini");
         }
     }
 
@@ -1012,6 +1106,17 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
             break;
         }
         sw.promoted = true;
+    }
+
+    // Verify promoted hash-tracked files (plugins.ini) BEFORE deleting any backup (FTP-1).
+    if (!swapFailed) {
+        for (const auto& sw : swaps) {
+            if (sw.verifyFinalHash && !verifyRemoteFileHash(sw.target, sw.expectedSize, sw.expectedHash)) {
+                swapFailed = true;
+                swapErr = "Final content verification failed for " + sw.target;
+                break;
+            }
+        }
     }
 
     if (swapFailed) {
@@ -1062,7 +1167,7 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
 
         bool allVerified = true;
         for (size_t i = swaps.size(); i > 0; --i) {
-            const auto& sw = swaps[i - 1];
+            auto& sw = swaps[i - 1];
             size_t targetSz = 0;
             size_t bakSz = 0;
             const RemoteProbeState tState = probeOrReconnect3(sw.target, targetSz);
@@ -1086,12 +1191,17 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
                             continue;
                         }
                     }
-                    if (ftpRenameDetailed(rbFd, sw.bakPath, sw.target, rbDeadline) != FtpRenameOutcome::Success) {
+                    if (ftpRenameDetailed(rbFd, sw.bakPath, sw.target, rbDeadline) == FtpRenameOutcome::Success) {
+                        sw.restoredFromBak = true;
+                    } else {
                         allVerified = false;
                     }
                 } else {
                     // Backup confirmed absent: NEVER delete target!
-                    if (tState != RemoteProbeState::Present) {
+                    // If the original was moved (or possibly moved) without confirmed restoration, rollback is INCOMPLETE.
+                    if (sw.movedToBak || sw.promoted || sw.bakUncertain || sw.promoteUncertain) {
+                        allVerified = false;
+                    } else if (tState != RemoteProbeState::Present) {
                         allVerified = false;
                     }
                 }
@@ -1119,7 +1229,10 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
             const RemoteProbeState tState = probeOrReconnect3(sw.target, tSz);
             const RemoteProbeState bState = probeOrReconnect3(sw.bakPath, bSz);
             if (sw.hadOriginal) {
-                if (tState != RemoteProbeState::Present || bState != RemoteProbeState::MissingConfirmed) {
+                if ((sw.movedToBak || sw.promoted || sw.bakUncertain || sw.promoteUncertain) &&
+                    !sw.restoredFromBak) {
+                    allVerified = false;
+                } else if (tState != RemoteProbeState::Present || bState != RemoteProbeState::MissingConfirmed) {
                     allVerified = false;
                 } else if (sw.origSize > 0 && tSz != sw.origSize) {
                     allVerified = false;

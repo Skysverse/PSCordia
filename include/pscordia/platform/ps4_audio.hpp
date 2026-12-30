@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -49,6 +50,11 @@ public:
         float preGainRms = 0.0f;
         float postGainRms = 0.0f;
         uint32_t sampleRate = 0;
+        // Per-window latched stats so transient errors between periodic logs are never missed.
+        int32_t winLastErrRc = 0;
+        uint32_t winMaxFailStreak = 0;
+        uint64_t winErrCount = 0;
+        uint64_t winMaxCallUs = 0;
     };
 
 #ifndef __PS4__
@@ -90,7 +96,15 @@ public:
     bool writePlaybackFrame48kStereo(const int16_t* src960Stereo);
     bool writeStreamPlaybackFrame48kStereo(const int16_t* src960Stereo);
     bool writeRawStereoSamples(const int16_t* srcStereo, size_t stereoSampleCount);
-    void clearPlaybackRing();
+
+    // Generation-isolated relay queue (REL-1): guarantees an in-flight write from
+    // an older TCP connection can NEVER credit a newer connection's PSAF counter.
+    uint64_t beginRelaySession();
+    void endRelaySession(uint64_t gen);
+    bool writeRelayStereoSamples(uint64_t gen, const int16_t* srcStereo, size_t stereoSampleCount);
+    uint64_t relaySessionFramesPlayed(uint64_t gen) const;
+    uint64_t relaySessionDroppedFrames(uint64_t gen) const;
+
     void setExternalPlaybackSink(ExternalPlaybackSink sink);
     void playTestTone();
 
@@ -98,6 +112,7 @@ public:
     void setGainAndVolume(float inputGain, float outputVolume);
     std::string diagnosticStatus() const;
     CaptureDiag captureDiag() const;
+    CaptureDiag consumeCaptureDiagWindow();
     bool isRunning() const { return running_.load(std::memory_order_acquire); }
     bool isMuted() const { return muted_.load(std::memory_order_relaxed); }
     float currentMicRms() const { return micRms_.load(std::memory_order_relaxed); }
@@ -163,6 +178,10 @@ private:
     std::atomic<uint64_t> capLastOkUs_{0};
     std::atomic<uint64_t> capDroppedFrames_{0};
     std::atomic<uint32_t> capSampleRate_{16000};
+    std::atomic<int32_t> capWinLastErrRc_{0};
+    std::atomic<uint32_t> capWinMaxFailStreak_{0};
+    std::atomic<uint64_t> capWinErrCount_{0};
+    std::atomic<uint64_t> capWinMaxCallUs_{0};
     std::atomic<int> testToneSamplesRemaining_{0};
     int testToneSamplePos_ = 0;
 
@@ -183,6 +202,13 @@ private:
 #ifndef __PS4__
     const HostAudioMockOps* activeMockOps_ = nullptr;
 #endif
+
+    mutable std::mutex relayQueueMutex_;
+    std::deque<int16_t> relayPcmQueue_;
+    uint64_t relayGenCounter_ = 0;
+    uint64_t activeRelayGen_ = 0;
+    uint64_t relayGenPlayedFrames_ = 0;
+    uint64_t relayGenDroppedFrames_ = 0;
 
     std::mutex sinkMutex_;
     ExternalPlaybackSink externalSink_;

@@ -567,6 +567,17 @@ bool Ps4Audio::init(int32_t userId,
     capLastOkUs_.store(0, std::memory_order_relaxed);
     capDroppedFrames_.store(0, std::memory_order_relaxed);
     capSampleRate_.store(16000, std::memory_order_relaxed);
+    capWinLastErrRc_.store(0, std::memory_order_relaxed);
+    capWinMaxFailStreak_.store(0, std::memory_order_relaxed);
+    capWinErrCount_.store(0, std::memory_order_relaxed);
+    capWinMaxCallUs_.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> rq(relayQueueMutex_);
+        relayPcmQueue_.clear();
+        activeRelayGen_ = 0;
+        relayGenPlayedFrames_ = 0;
+        relayGenDroppedFrames_ = 0;
+    }
     const int32_t autoReqPort = isBackgroundDaemon
         ? static_cast<int32_t>(AudioOutPortPreference::Bgm)
         : static_cast<int32_t>(AudioOutPortPreference::Voice);
@@ -727,6 +738,13 @@ void Ps4Audio::shutdown() {
     micRing_->clear();
     playbackRing_->clear();
     streamPlaybackRing_->clear();
+    {
+        std::lock_guard<std::mutex> rq(relayQueueMutex_);
+        relayPcmQueue_.clear();
+        activeRelayGen_ = 0;
+        relayGenPlayedFrames_ = 0;
+        relayGenDroppedFrames_ = 0;
+    }
 
     if (inHandle_ >= 0) {
         hwInClose(inHandle_);
@@ -793,9 +811,66 @@ bool Ps4Audio::writeRawStereoSamples(const int16_t* srcStereo, size_t stereoSamp
     return playbackRing_->push(srcStereo, stereoSampleCount) == stereoSampleCount;
 }
 
-void Ps4Audio::clearPlaybackRing() {
-    std::unique_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
-    playbackRing_->clear();
+uint64_t Ps4Audio::beginRelaySession() {
+    std::lock_guard<std::mutex> rq(relayQueueMutex_);
+    const uint64_t gen = ++relayGenCounter_;
+    activeRelayGen_ = gen;
+    relayPcmQueue_.clear();
+    relayGenPlayedFrames_ = 0;
+    relayGenDroppedFrames_ = 0;
+    return gen;
+}
+
+void Ps4Audio::endRelaySession(uint64_t gen) {
+    if (gen == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> rq(relayQueueMutex_);
+    if (activeRelayGen_ == gen) {
+        relayPcmQueue_.clear();
+        activeRelayGen_ = ++relayGenCounter_;
+        relayGenPlayedFrames_ = 0;
+        relayGenDroppedFrames_ = 0;
+    }
+}
+
+bool Ps4Audio::writeRelayStereoSamples(uint64_t gen, const int16_t* srcStereo, size_t stereoSampleCount) {
+    if (gen == 0 || !srcStereo || stereoSampleCount == 0 || !running_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    constexpr size_t kMaxRelayBacklog = static_cast<size_t>(kOpusFrameSamples) * 2u * 3u;
+    constexpr size_t kTargetRelayBacklog = static_cast<size_t>(kOpusFrameSamples) * 2u * 1u;
+    std::lock_guard<std::mutex> rq(relayQueueMutex_);
+    if (!running_.load(std::memory_order_relaxed) || gen != activeRelayGen_) {
+        return false;
+    }
+    for (size_t i = 0; i < stereoSampleCount; ++i) {
+        relayPcmQueue_.push_back(srcStereo[i]);
+    }
+    if (relayPcmQueue_.size() > kMaxRelayBacklog) {
+        const size_t dropSamples = relayPcmQueue_.size() - kTargetRelayBacklog;
+        for (size_t i = 0; i < dropSamples; ++i) {
+            relayPcmQueue_.pop_front();
+        }
+        relayGenDroppedFrames_ += static_cast<uint64_t>(dropSamples / 2u);
+    }
+    return true;
+}
+
+uint64_t Ps4Audio::relaySessionFramesPlayed(uint64_t gen) const {
+    if (gen == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> rq(relayQueueMutex_);
+    return (gen == activeRelayGen_) ? relayGenPlayedFrames_ : 0ULL;
+}
+
+uint64_t Ps4Audio::relaySessionDroppedFrames(uint64_t gen) const {
+    if (gen == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> rq(relayQueueMutex_);
+    return (gen == activeRelayGen_) ? relayGenDroppedFrames_ : 0ULL;
 }
 
 void Ps4Audio::setExternalPlaybackSink(ExternalPlaybackSink sink) {
@@ -836,6 +911,10 @@ Ps4Audio::CaptureDiag Ps4Audio::captureDiag() const {
     d.preGainRms = capPreGainRms_.load(std::memory_order_relaxed);
     d.postGainRms = micRms_.load(std::memory_order_relaxed);
     d.sampleRate = capSampleRate_.load(std::memory_order_relaxed);
+    d.winLastErrRc = capWinLastErrRc_.load(std::memory_order_relaxed);
+    d.winMaxFailStreak = capWinMaxFailStreak_.load(std::memory_order_relaxed);
+    d.winErrCount = capWinErrCount_.load(std::memory_order_relaxed);
+    d.winMaxCallUs = capWinMaxCallUs_.load(std::memory_order_relaxed);
     d.blockedInCall = (d.lastEnterUs > d.lastReturnUs &&
                        nowUs >= d.lastEnterUs &&
                        (nowUs - d.lastEnterUs) > 500000ULL);
@@ -843,6 +922,15 @@ Ps4Audio::CaptureDiag Ps4Audio::captureDiag() const {
               (d.failStreak > 0u ||
                (d.lastOkUs == 0u && d.calls > 0u) ||
                (d.lastOkUs > 0u && nowUs >= d.lastOkUs && (nowUs - d.lastOkUs) > 500000ULL));
+    return d;
+}
+
+Ps4Audio::CaptureDiag Ps4Audio::consumeCaptureDiagWindow() {
+    CaptureDiag d = captureDiag();
+    d.winLastErrRc = capWinLastErrRc_.exchange(0, std::memory_order_relaxed);
+    d.winMaxFailStreak = capWinMaxFailStreak_.exchange(0, std::memory_order_relaxed);
+    d.winErrCount = capWinErrCount_.exchange(0, std::memory_order_relaxed);
+    d.winMaxCallUs = capWinMaxCallUs_.exchange(0, std::memory_order_relaxed);
     return d;
 }
 
@@ -873,11 +961,20 @@ void Ps4Audio::captureLoop() {
                 capLastEnterUs_.store(enterUs, std::memory_order_relaxed);
                 const int32_t rc = hwInInput(inHandle_, grain);
                 const uint64_t retUs = nowAudioUs();
+                const uint64_t callDurUs = (retUs >= enterUs) ? (retUs - enterUs) : 0ULL;
+                uint64_t prevMaxDur = capWinMaxCallUs_.load(std::memory_order_relaxed);
+                while (callDurUs > prevMaxDur &&
+                       !capWinMaxCallUs_.compare_exchange_weak(prevMaxDur, callDurUs, std::memory_order_relaxed)) {}
                 capLastReturnUs_.store(retUs, std::memory_order_relaxed);
                 capLastRc_.store(rc, std::memory_order_relaxed);
                 capCalls_.fetch_add(1, std::memory_order_relaxed);
                 if (rc < 0) {
-                    capFailStreak_.fetch_add(1, std::memory_order_relaxed);
+                    const uint32_t newStreak = capFailStreak_.fetch_add(1, std::memory_order_relaxed) + 1u;
+                    capWinLastErrRc_.store(rc, std::memory_order_relaxed);
+                    capWinErrCount_.fetch_add(1, std::memory_order_relaxed);
+                    uint32_t prevMaxStreak = capWinMaxFailStreak_.load(std::memory_order_relaxed);
+                    while (newStreak > prevMaxStreak &&
+                           !capWinMaxFailStreak_.compare_exchange_weak(prevMaxStreak, newStreak, std::memory_order_relaxed)) {}
                     micRms_.store(0.0f, std::memory_order_relaxed);
                     capPreGainRms_.store(0.0f, std::memory_order_relaxed);
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -1198,7 +1295,33 @@ void Ps4Audio::playbackLoop() {
         }
 
         bool hasVoice = false;
-        if (playbackRing_->availableRead() >= stereoCount) {
+        uint64_t poppedRelayGen = 0;
+        {
+            std::lock_guard<std::mutex> rq(relayQueueMutex_);
+            if (relayPcmQueue_.size() > kMaxPlayBacklog) {
+                const size_t dropSamples = relayPcmQueue_.size() - kTargetPlayBacklog;
+                for (size_t i = 0; i < dropSamples; ++i) {
+                    relayPcmQueue_.pop_front();
+                }
+                relayGenDroppedFrames_ += static_cast<uint64_t>(dropSamples / 2u);
+            }
+            if (relayPcmQueue_.size() >= stereoCount) {
+                for (size_t i = 0; i < stereoCount; ++i) {
+                    grainStereo[i] = relayPcmQueue_.front();
+                    relayPcmQueue_.pop_front();
+                }
+                poppedRelayGen = activeRelayGen_;
+                hasVoice = true;
+            }
+        }
+        if (hasVoice) {
+            if (outVol != 1.0f) {
+                for (size_t i = 0; i < stereoCount; ++i) {
+                    float s = static_cast<float>(grainStereo[i]) * outVol;
+                    grainStereo[i] = static_cast<int16_t>(std::max(-32768.0f, std::min(32767.0f, s)));
+                }
+            }
+        } else if (playbackRing_->availableRead() >= stereoCount) {
             playbackRing_->pop(grainStereo, stereoCount);
             if (outVol != 1.0f) {
                 for (size_t i = 0; i < stereoCount; ++i) {
@@ -1210,6 +1333,16 @@ void Ps4Audio::playbackLoop() {
         } else {
             std::memset(grainStereo, 0, stereoCount * sizeof(int16_t));
         }
+
+        auto creditRelayFrames = [&](uint64_t gen, uint64_t frames) {
+            if (gen == 0) {
+                return;
+            }
+            std::lock_guard<std::mutex> rq(relayQueueMutex_);
+            if (gen == activeRelayGen_) {
+                relayGenPlayedFrames_ += frames;
+            }
+        };
 
         bool hasStream = false;
         if (streamPlaybackRing_->availableRead() >= stereoCount) {
@@ -1323,6 +1456,7 @@ void Ps4Audio::playbackLoop() {
             playbackProgress_.fetch_add(1, std::memory_order_relaxed);
             if (hasVoice) {
                 playbackFramesPlayed_.fetch_add(static_cast<uint64_t>(grainFrames), std::memory_order_relaxed);
+                creditRelayFrames(poppedRelayGen, static_cast<uint64_t>(grainFrames));
             }
             voiceGrainCount_.store(voiceGrains, std::memory_order_relaxed);
             if (grainPeak > 0) {
@@ -1414,6 +1548,7 @@ void Ps4Audio::playbackLoop() {
                     playbackProgress_.fetch_add(1, std::memory_order_relaxed);
                     if (hasVoice) {
                         playbackFramesPlayed_.fetch_add(static_cast<uint64_t>(grainFrames), std::memory_order_relaxed);
+                        creditRelayFrames(poppedRelayGen, static_cast<uint64_t>(grainFrames));
                     }
                 }
                 const uint64_t snapNowUs = nowAudioUs();
@@ -1469,6 +1604,7 @@ void Ps4Audio::playbackLoop() {
             playbackProgress_.fetch_add(1, std::memory_order_relaxed);
             if (hasVoice) {
                 playbackFramesPlayed_.fetch_add(static_cast<uint64_t>(grainFrames), std::memory_order_relaxed);
+                creditRelayFrames(poppedRelayGen, static_cast<uint64_t>(grainFrames));
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }

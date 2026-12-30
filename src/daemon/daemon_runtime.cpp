@@ -47,7 +47,7 @@ DaemonRuntime::~DaemonRuntime() {
     stop();
 }
 
-bool DaemonRuntime::start(int32_t userId, bool manageAudio, bool isEmbedded) {
+bool DaemonRuntime::start(int32_t userId, bool manageAudio, bool isEmbedded, uint16_t ipcPortOverride) {
     std::lock_guard<std::mutex> lc(lifecycleMutex_);
     if (running_.load(std::memory_order_acquire)) {
         return true;
@@ -59,6 +59,7 @@ bool DaemonRuntime::start(int32_t userId, bool manageAudio, bool isEmbedded) {
     userId_ = userId;
     manageAudio_ = manageAudio;
     isEmbedded_ = isEmbedded;
+    ipcPortOverride_ = ipcPortOverride;
     stopRequested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     PSC_LOG_INFO("DAEMON", std::string("Spawning DaemonRuntime worker thread (embedded=") +
@@ -115,6 +116,14 @@ void DaemonRuntime::runLoop() {
     state.configError = cfgErr;
     state.daveEnabled = DaveSession::isCompiledWithDave();
     state.daemonVersion = kDaemonBuildVersion;
+    {
+        static std::atomic<uint64_t> gInstSeq{0};
+        const uint64_t seq = gInstSeq.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+        const uint64_t ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        state.daemonInstanceId = std::to_string(ns) + "-" + std::to_string(seq);
+    }
     state.isEmbedded = isEmbedded_;
 
     std::atomic<bool> notificationsEnabledAtomic{config.notificationsEnabled};
@@ -722,14 +731,15 @@ void DaemonRuntime::runLoop() {
     }
 
     PSC_LOG_INFO("DAEMON", "[8/8] Starting IpcServer");
-    if (!ipcServer->start(config.ipcPort, [&](int clientFd, const nlohmann::json& cmd) {
+    const uint16_t bindPort = (ipcPortOverride_ != 0) ? ipcPortOverride_ : config.ipcPort;
+    if (!ipcServer->start(bindPort, [&](int clientFd, const nlohmann::json& cmd) {
         std::lock_guard<std::mutex> lk(taskMutex);
         if (taskQueue.size() >= kMaxTaskQueue) {
             return;
         }
         taskQueue.push_back(DaemonTask{clientFd, cmd});
     })) {
-        PSC_LOG_ERROR("DAEMON", "IpcServer failed to bind port " + std::to_string(config.ipcPort) + "; stopping daemon");
+        PSC_LOG_ERROR("DAEMON", "IpcServer failed to bind port " + std::to_string(bindPort) + "; stopping daemon");
         running_.store(false);
         return;
     }
