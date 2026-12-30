@@ -127,17 +127,27 @@ int main(int /*argc*/, char* /*argv*/[]) {
     Ps4Audio fgAudio;
     AudioFrameClient audioClient;
     bool fgAudioActive = false;
-    AudioOutPortPreference fgAudioPort = localCfg.audio.outputPort;
     const uint64_t uiStartMs = SDL_GetTicks64();
 
-    // Async GoldHEN FTP installer state so the UI loop never freezes (FTP-3).
-    std::atomic<bool> installRunning{false};
-    std::atomic<bool> installDone{false};
+    // Single-phase async GoldHEN FTP installer state (THR-1 / UPD-2).
+    enum class InstallPhase : int { Idle = 0, Running = 1, Finished = 2 };
+    std::atomic<int> installPhase{static_cast<int>(InstallPhase::Idle)};
+    std::atomic<bool> cancelInstall{false};
     std::mutex installMsgMutex;
     std::string installResultMsg;
+    bool installResultOk = false;
     LargeStackThread installThread;
 
+    uint64_t nextFgAudioRetryMs = 0;
+    uint64_t nextEmbeddedRetryMs = 0;
+    uint64_t embeddedRetryBackoffMs = 1000;
+
     UiViewState view;
+    {
+        const DaemonInstallReceipt rec = readInstalledDaemonReceipt();
+        view.installedReceiptVersion = rec.version;
+        view.installedOnInstanceId = rec.instanceId;
+    }
     view.uiSpanish = (localCfg.uiLanguage == "es");
     view.uiTheme = localCfg.uiTheme;
     view.autoOpenStage = localCfg.autoOpenStage;
@@ -183,7 +193,6 @@ int main(int /*argc*/, char* /*argv*/[]) {
         localCfg.uiTheme = view.uiTheme;
         localCfg.autoOpenStage = view.autoOpenStage;
         localCfg.notificationsEnabled = view.notificationsEnabled;
-        localCfg.audio.outputPort = view.audioOutputPort;
         localCfg.stream.quality = view.streamQuality;
         localCfg.audio.startMuted = view.startMuted;
 
@@ -236,12 +245,28 @@ int main(int /*argc*/, char* /*argv*/[]) {
             }
         }
 
-        if (installDone.exchange(false, std::memory_order_acq_rel)) {
+        if (installPhase.load(std::memory_order_acquire) == static_cast<int>(InstallPhase::Finished)) {
             if (installThread.joinable()) {
                 installThread.join();
             }
-            std::lock_guard<std::mutex> lk(installMsgMutex);
-            view.settingsNotice = installResultMsg;
+            std::string finishedMsg;
+            bool finishedOk = false;
+            {
+                std::lock_guard<std::mutex> lk(installMsgMutex);
+                finishedMsg = installResultMsg;
+                finishedOk = installResultOk;
+            }
+            if (finishedOk) {
+                const DaemonInstallReceipt rec = readInstalledDaemonReceipt();
+                view.installPendingRestart = true;
+                view.installedDuringThisUiRun = true;
+                view.installedReceiptVersion = rec.version.empty() ? view.installedReceiptVersion : rec.version;
+                view.installedOnInstanceId = rec.instanceId.empty() ? view.snapshot.daemonInstanceId : rec.instanceId;
+                view.daemonOutdated = false;
+                view.confirmDowngradeArmed = false;
+            }
+            view.settingsNotice = finishedMsg;
+            installPhase.store(static_cast<int>(InstallPhase::Idle), std::memory_order_release);
         }
 
         const uint64_t nowMs = SDL_GetTicks64();
@@ -251,25 +276,45 @@ int main(int /*argc*/, char* /*argv*/[]) {
             sys.tryLaunchDaemon("PSCD00002");
         }
         const uint64_t fallbackDelayMs = daemonInstalled ? 5000u : 200u;
-        if (!ipcClient.isConnected() && !embeddedDaemon.isRunning() && (nowMs - uiStartMs) >= fallbackDelayMs) {
+        if (!ipcClient.isConnected() && !embeddedDaemon.isRunning() &&
+            (nowMs - uiStartMs) >= fallbackDelayMs && nowMs >= nextEmbeddedRetryMs) {
             PSC_LOG_INFO("UI-MAIN", "Starting embedded DaemonRuntime (closing PSCordia stops voice/call; install PSCD00002 for background audio in games)");
-            embeddedDaemon.start(sys.userId(), true, true);
+            if (embeddedDaemon.start(sys.userId(), true, true)) {
+                embeddedRetryBackoffMs = 1000;
+                nextEmbeddedRetryMs = nowMs + 1000;
+            } else {
+                nextEmbeddedRetryMs = nowMs + embeddedRetryBackoffMs;
+                embeddedRetryBackoffMs = std::min<uint64_t>(5000, embeddedRetryBackoffMs * 2);
+            }
         }
         view.daemonConnected = ipcClient.isConnected();
-        view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning();
-        if (view.daemonIsExternal && !fgAudioActive) {
+        if (!view.daemonConnected) {
+            if (view.hasValidSnapshot) {
+                view.snapshot = DaemonStateSnapshot{};
+            }
+            view.hasValidSnapshot = false;
+            view.daemonOutdated = false;
+            view.daemonNewer = false;
+            view.confirmDowngradeArmed = false;
+        }
+        // Wait for confirmed identity snapshot before classifying daemon as external and opening fgAudio (IPC-1).
+        view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning() &&
+                                view.hasValidSnapshot && !view.snapshot.isEmbedded;
+        if (view.daemonIsExternal && !fgAudioActive && nowMs >= nextFgAudioRetryMs) {
             if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
                 fgAudio.waitForOutputReady(250)) {
-                fgAudioPort = localCfg.audio.outputPort;
                 audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
                 fgAudioActive = true;
+                nextFgAudioRetryMs = 0;
             } else {
                 fgAudio.shutdown();
+                nextFgAudioRetryMs = nowMs + 1000u;
             }
         } else if (!view.daemonIsExternal && fgAudioActive) {
             audioClient.setActive(false, nullptr);
             fgAudio.shutdown();
             fgAudioActive = false;
+            nextFgAudioRetryMs = 0;
         }
 
         if (view.daemonConnected && !wasConnected) {
@@ -284,12 +329,58 @@ int main(int /*argc*/, char* /*argv*/[]) {
 
         nlohmann::json ipcEv;
         while (ipcClient.popEvent(ipcEv)) {
-            const std::string evName = ipcEv.value("event", "");
+            if (!ipcEv.is_object() || !ipcEv.contains("event") || !ipcEv["event"].is_string()) {
+                continue;
+            }
+            const std::string evName = ipcEv["event"].get<std::string>();
             if (evName == "state_snapshot") {
-                view.snapshot = ipc::parseStateSnapshot(ipcEv);
-                view.bannerError.clear();
-                if (view.snapshot.voiceStatus == VoiceStatus::Connected && view.autoOpenStage) {
-                    view.voiceStageMode = true;
+                DaemonStateSnapshot parsedSnap;
+                if (ipc::parseStateSnapshotSafe(ipcEv, parsedSnap)) {
+                    const std::string prevVer = view.snapshot.daemonVersion;
+                    const std::string prevInstId = view.snapshot.daemonInstanceId;
+                    view.snapshot = std::move(parsedSnap);
+                    view.hasValidSnapshot = true;
+                    if (view.snapshot.daemonVersion != prevVer || view.snapshot.daemonInstanceId != prevInstId) {
+                        view.confirmDowngradeArmed = false;
+                    }
+                    view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning() && !view.snapshot.isEmbedded;
+                    const DaemonVersionRelation verRel =
+                        ipc::compareDaemonVersion(view.snapshot, kDaemonBuildVersion);
+                    if (view.daemonIsExternal) {
+                        if (view.installedDuringThisUiRun) {
+                            // Keep pending restart across Same/Newer snapshots from the SAME running daemon instance (UPD-2).
+                            const bool differentInstance =
+                                !view.snapshot.daemonInstanceId.empty() &&
+                                !view.installedOnInstanceId.empty() &&
+                                view.snapshot.daemonInstanceId != view.installedOnInstanceId;
+                            if (differentInstance) {
+                                view.installPendingRestart = false;
+                                view.installedDuringThisUiRun = false;
+                                view.installedOnInstanceId.clear();
+                            }
+                        } else if (!view.installedOnInstanceId.empty() &&
+                                   !view.snapshot.daemonInstanceId.empty() &&
+                                   view.snapshot.daemonInstanceId == view.installedOnInstanceId) {
+                            // Persisted receipt matches the currently running daemon instance across UI restarts.
+                            view.installPendingRestart = true;
+                        } else if (verRel == DaemonVersionRelation::Same || verRel == DaemonVersionRelation::Newer) {
+                            view.installPendingRestart = false;
+                        } else if (!view.installedReceiptVersion.empty() &&
+                                   view.installedReceiptVersion == kDaemonBuildVersion &&
+                                   (verRel == DaemonVersionRelation::Older || verRel == DaemonVersionRelation::Legacy)) {
+                            view.installPendingRestart = true;
+                        }
+                    }
+                    view.daemonNewer = view.daemonIsExternal && (verRel == DaemonVersionRelation::Newer);
+                    // Notice-only update detection (UPD-1 / FTP-1): warn ONLY on Older/Legacy external daemon,
+                    // never on Unknown or Newer.
+                    view.daemonOutdated = view.daemonIsExternal && !view.installPendingRestart &&
+                                          (verRel == DaemonVersionRelation::Older ||
+                                           verRel == DaemonVersionRelation::Legacy);
+                    view.bannerError.clear();
+                    if (view.snapshot.voiceStatus == VoiceStatus::Connected && view.autoOpenStage) {
+                        view.voiceStageMode = true;
+                    }
                 }
             } else if (evName == "gateway_status") {
                 view.snapshot.gatewayStatus = static_cast<ConnectionStatus>(ipcEv.value("status", 0));
@@ -533,7 +624,10 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 view.showLogOverlay = false;
                 view.showStreamOverlay = false;
                 view.showSettingsOverlay = !view.showSettingsOverlay;
-                view.settingsNotice.clear();
+                if (!view.installPendingRestart &&
+                    installPhase.load(std::memory_order_acquire) == static_cast<int>(InstallPhase::Idle)) {
+                    view.settingsNotice.clear();
+                }
             }
             if (pad.justPressed(PadButton::R3) && !view.spotlightMode) {
                 if (view.showQrLoginOverlay) {
@@ -605,10 +699,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
             } else if (view.showSettingsOverlay) {
                 if (pad.justPressed(PadButton::Circle)) {
                     view.showSettingsOverlay = false;
+                    view.confirmDowngradeArmed = false;
                 } else if (pad.justPressed(PadButton::Up)) {
                     view.selectedSettingIdx = (view.selectedSettingIdx + 9) % 10;
+                    view.confirmDowngradeArmed = false;
                 } else if (pad.justPressed(PadButton::Down)) {
                     view.selectedSettingIdx = (view.selectedSettingIdx + 1) % 10;
+                    view.confirmDowngradeArmed = false;
                 } else if (pad.justPressed(PadButton::Left) || pad.justPressed(PadButton::Right) ||
                            pad.justPressed(PadButton::Cross)) {
                     const int dir = pad.justPressed(PadButton::Left) ? -1 : 1;
@@ -647,56 +744,15 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     } else if (view.selectedSettingIdx == 2) {
                         view.autoOpenStage = !view.autoOpenStage;
                         localCfg.autoOpenStage = view.autoOpenStage;
-                    } else if (view.selectedSettingIdx == 3) {
-                        constexpr AudioOutPortPreference kPorts[5] = {
-                            AudioOutPortPreference::Aux,
-                            AudioOutPortPreference::Personal,
-                            AudioOutPortPreference::Main,
-                            AudioOutPortPreference::Bgm,
-                            AudioOutPortPreference::Voice
-                        };
-                        int cur = 0;
-                        for (int pi = 0; pi < 5; ++pi) {
-                            if (kPorts[pi] == view.audioOutputPort) { cur = pi; break; }
-                        }
-                        if (!pad.justPressed(PadButton::Cross)) {
-                            view.audioOutputPort = kPorts[(cur + dir + 5) % 5];
-                        }
-                        // Save and apply audio port immediately + play a short test chime!
-                        AppConfig diskCfg;
-                        std::string diskPath, diskErr;
-                        if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
-                            localCfg = diskCfg;
-                            loadedPath = diskPath;
-                        }
-                        localCfg.audio.outputPort = view.audioOutputPort;
-                        const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
-                        std::string saveErr;
-                        if (saveConfig(targetPath, localCfg, saveErr)) {
-                            if (fgAudioActive) {
-                                if (fgAudioPort != localCfg.audio.outputPort) {
-                                    // Stop and join audioClient BEFORE reopening fgAudio rings (A2).
-                                    audioClient.setActive(false, nullptr);
-                                    fgAudio.shutdown();
-                                    if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
-                                        fgAudio.waitForOutputReady(250)) {
-                                        fgAudioPort = localCfg.audio.outputPort;
-                                        audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
-                                    } else {
-                                        fgAudio.shutdown();
-                                        fgAudioActive = false;
-                                    }
-                                }
-                            }
+                    } else if (view.selectedSettingIdx == 3 && pad.justPressed(PadButton::Cross)) {
+                        if (view.daemonConnected && ipcClient.sendCommand(ipc::makeCmdTestAudio())) {
                             view.settingsNotice = view.uiSpanish
-                                ? "Puerto de audio aplicado + tono de prueba enviado (usa Izq/Der para cambiar, [X] para probar)."
-                                : "Audio port applied + test chime sent (Left/Right to switch, [X] to test chime).";
-                            if (view.daemonConnected) {
-                                ipcClient.sendCommand(ipc::makeCmdReloadConfig());
-                                ipcClient.sendCommand(ipc::makeCmdTestAudio());
-                            }
+                                ? "Tono de prueba enviado (Audio Auto: App + XMB + Juego)."
+                                : "Test chime sent (Auto Audio: UI + XMB + Game).";
                         } else {
-                            view.settingsNotice = saveErr;
+                            view.settingsNotice = view.uiSpanish
+                                ? "No se pudo enviar el tono (daemon desconectado o error IPC)."
+                                : "Could not send test chime (daemon disconnected or IPC error).";
                         }
                     } else if (view.selectedSettingIdx == 4) {
                         constexpr StreamQualityPreset kPresets[4] = {
@@ -756,31 +812,61 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     } else if (view.selectedSettingIdx == 7 && pad.justPressed(PadButton::Cross)) {
                         openQrLogin();
                     } else if (view.selectedSettingIdx == 8 && pad.justPressed(PadButton::Cross)) {
-                        if (!installRunning.load(std::memory_order_acquire)) {
-                            if (installThread.joinable()) {
-                                installThread.join();
-                            }
-                            installRunning.store(true, std::memory_order_release);
-                            installDone.store(false, std::memory_order_release);
+                        if (view.installPendingRestart) {
                             view.settingsNotice = view.uiSpanish
-                                ? "Instalando daemon + plugin via GoldHEN FTP..."
-                                : "Installing daemon + plugin via GoldHEN FTP...";
-                            const bool esCopy = view.uiSpanish;
-                            const bool started = installThread.start([&, esCopy]() {
-                                std::string instMsg;
-                                (void)installBundledDaemonViaGoldHenFtp(instMsg, esCopy);
+                                ? "Ya actualizado — reinicia la PS4 para aplicar el nuevo daemon."
+                                : "Already updated — restart your PS4 to apply the new daemon.";
+                        } else if (view.daemonConnected && !view.hasValidSnapshot && !embeddedDaemon.isRunning()) {
+                            // Wait for identity snapshot before writing over an unknown external daemon version (UPD-1).
+                            view.settingsNotice = view.uiSpanish
+                                ? "Comprobando version del daemon... Espera un momento."
+                                : "Checking daemon version... Please wait.";
+                        } else if (view.daemonNewer && !view.confirmDowngradeArmed) {
+                            view.confirmDowngradeArmed = true;
+                            view.settingsNotice = view.uiSpanish
+                                ? "AVISO: El daemon instalado es MAS NUEVO. Pulsa [X] otra vez para bajar de version."
+                                : "WARNING: Installed daemon is NEWER. Press [X] again to confirm downgrade.";
+                        } else {
+                            int expectedIdle = static_cast<int>(InstallPhase::Idle);
+                            if (installPhase.compare_exchange_strong(
+                                    expectedIdle, static_cast<int>(InstallPhase::Running),
+                                    std::memory_order_acq_rel)) {
+                                view.confirmDowngradeArmed = false;
+                                cancelInstall.store(false, std::memory_order_release);
+                                if (installThread.joinable()) {
+                                    installThread.join();
+                                }
                                 {
                                     std::lock_guard<std::mutex> lk(installMsgMutex);
-                                    installResultMsg = instMsg;
+                                    installResultMsg = view.uiSpanish
+                                        ? "Error inesperado durante la instalacion."
+                                        : "Unexpected error during installation.";
+                                    installResultOk = false;
                                 }
-                                installRunning.store(false, std::memory_order_release);
-                                installDone.store(true, std::memory_order_release);
-                            }, 256u * 1024u);
-                            if (!started) {
-                                installRunning.store(false, std::memory_order_release);
                                 view.settingsNotice = view.uiSpanish
-                                    ? "No se pudo iniciar el hilo del instalador."
-                                    : "Failed to start installer thread.";
+                                    ? "Instalando daemon via GoldHEN FTP..."
+                                    : "Installing daemon via GoldHEN FTP...";
+                                const bool esCopy = view.uiSpanish;
+                                const std::string instIdCopy = view.snapshot.daemonInstanceId;
+                                const bool started = installThread.start([&, esCopy, instIdCopy]() {
+                                    struct PhaseGuard {
+                                        std::atomic<int>& phase;
+                                        ~PhaseGuard() noexcept {
+                                            phase.store(static_cast<int>(InstallPhase::Finished), std::memory_order_release);
+                                        }
+                                    } guard{installPhase};
+                                    std::string instMsg;
+                                    const bool ok = installBundledDaemonViaGoldHenFtp(instMsg, esCopy, &cancelInstall, instIdCopy);
+                                    std::lock_guard<std::mutex> lk(installMsgMutex);
+                                    installResultMsg = instMsg;
+                                    installResultOk = ok;
+                                }, 256u * 1024u);
+                                if (!started) {
+                                    installPhase.store(static_cast<int>(InstallPhase::Idle), std::memory_order_release);
+                                    view.settingsNotice = view.uiSpanish
+                                        ? "No se pudo iniciar el hilo del instalador."
+                                        : "Failed to start installer thread.";
+                                }
                             }
                         }
                     } else if (view.selectedSettingIdx == 9 && pad.justPressed(PadButton::Cross)) {
@@ -794,7 +880,6 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         localCfg.uiTheme = view.uiTheme;
                         localCfg.autoOpenStage = view.autoOpenStage;
                         localCfg.notificationsEnabled = view.notificationsEnabled;
-                        localCfg.audio.outputPort = view.audioOutputPort;
                         localCfg.stream.quality = view.streamQuality;
                         localCfg.audio.startMuted = view.startMuted;
 
@@ -1091,6 +1176,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
     audioClient.setActive(false, nullptr);
     fgAudio.shutdown();
     remoteAuth.stop();
+    cancelInstall.store(true, std::memory_order_release);
     if (installThread.joinable()) {
         installThread.join();
     }

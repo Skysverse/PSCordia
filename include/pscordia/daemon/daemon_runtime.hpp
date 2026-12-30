@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace pscordia {
 
@@ -20,17 +21,20 @@ public:
     DaemonRuntime(const DaemonRuntime&) = delete;
     DaemonRuntime& operator=(const DaemonRuntime&) = delete;
 
-    bool start(int32_t userId, bool manageAudio = true, bool isEmbedded = false);
+    bool start(int32_t userId, bool manageAudio = true, bool isEmbedded = false, uint16_t ipcPortOverride = 0);
     void stop();
-    bool isRunning() const { return running_.load(std::memory_order_relaxed); }
+    bool isRunning() const { return running_.load(std::memory_order_acquire); }
 
 private:
     void runLoop();
 
+    std::mutex lifecycleMutex_;
+    std::atomic<bool> stopRequested_{false};
     std::atomic<bool> running_{false};
     int32_t userId_ = 0;
     bool manageAudio_ = true;
     bool isEmbedded_ = false;
+    uint16_t ipcPortOverride_ = 0;
     LargeStackThread worker_;
 };
 

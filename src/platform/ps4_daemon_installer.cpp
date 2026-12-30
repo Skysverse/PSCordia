@@ -1,6 +1,8 @@
 #include "pscordia/platform/ps4_daemon_installer.hpp"
 #include "pscordia/core/logger.hpp"
+#include "pscordia/ipc/ipc_protocol.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
@@ -8,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <netinet/in.h>
 #include <sys/select.h>
@@ -28,6 +31,10 @@ constexpr const char* kRemotePluginsIni = "/data/GoldHEN/plugins.ini";
 int64_t nowMonotonicMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool deadlineExceeded(int64_t deadlineMs) {
+    return deadlineMs > 0 && nowMonotonicMs() >= deadlineMs;
 }
 
 std::string trimWhitespace(const std::string& s) {
@@ -58,7 +65,31 @@ bool containsPermissionHint(const std::string& reply) {
            low.find("not allowed") != std::string::npos;
 }
 
+bool containsMissingHint(const std::string& reply) {
+    const std::string low = toLowerAsciiCopy(reply);
+    return low.find("not found") != std::string::npos ||
+           low.find("no such") != std::string::npos ||
+           low.find("does not exist") != std::string::npos ||
+           low.find("cannot find") != std::string::npos;
+}
+
+uint64_t fnv1aInit() {
+    return 14695981039346656037ULL;
+}
+
+uint64_t fnv1aUpdate(uint64_t hash, const void* data, size_t len) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        hash ^= static_cast<uint64_t>(bytes[i]);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
 bool fileSizeOk(const char* path, size_t minBytes, size_t& outSize) {
+    if (!path || !*path) {
+        return false;
+    }
     struct stat st {};
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
         return false;
@@ -67,42 +98,108 @@ bool fileSizeOk(const char* path, size_t minBytes, size_t& outSize) {
     return outSize >= minBytes;
 }
 
-int connectLoopback(uint16_t port, int timeoutSec) {
+bool applyRemainingSocketTimeout(int fd, int64_t deadlineMs, int maxTimeoutMs) {
+    if (deadlineExceeded(deadlineMs)) {
+        return false;
+    }
+    int timeoutMs = maxTimeoutMs;
+    if (deadlineMs > 0) {
+        const int64_t remMs = deadlineMs - nowMonotonicMs();
+        if (remMs <= 0) {
+            return false;
+        }
+        timeoutMs = static_cast<int>(std::max<int64_t>(1LL, std::min<int64_t>(remMs, maxTimeoutMs)));
+    }
+    timeval tv {};
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+        return false;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+        return false;
+    }
+    return true;
+}
+
+int connectLoopback(uint16_t port, int maxTimeoutMs, int64_t deadlineMs) {
+    if (deadlineExceeded(deadlineMs)) {
+        return -1;
+    }
+    int timeoutMs = maxTimeoutMs;
+    if (deadlineMs > 0) {
+        const int64_t remMs = deadlineMs - nowMonotonicMs();
+        if (remMs <= 0) {
+            return -1;
+        }
+        timeoutMs = static_cast<int>(std::max<int64_t>(1LL, std::min<int64_t>(remMs, maxTimeoutMs)));
+    }
+
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         return -1;
     }
-    timeval tv { timeoutSec, 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #ifdef SO_NOSIGPIPE
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
+
+    const int origFlags = fcntl(fd, F_GETFL, 0);
+    if (origFlags >= 0) {
+        fcntl(fd, F_SETFL, origFlags | O_NONBLOCK);
+    }
 
     sockaddr_in addr {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    int rc = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (rc != 0) {
+        if (errno != EINPROGRESS && errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        timeval tv {};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        rc = select(fd + 1, nullptr, &wfds, nullptr, &tv);
+        if (rc <= 0) {
+            close(fd);
+            return -1;
+        }
+        int soErr = 0;
+        socklen_t soLen = sizeof(soErr);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) < 0 || soErr != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+
+    if (origFlags >= 0) {
+        fcntl(fd, F_SETFL, origFlags);
+    }
+    if (!applyRemainingSocketTimeout(fd, deadlineMs, maxTimeoutMs)) {
         close(fd);
         return -1;
     }
     return fd;
 }
 
-bool deadlineExceeded(int64_t deadlineMs) {
-    return deadlineMs > 0 && nowMonotonicMs() >= deadlineMs;
-}
-
 bool sendAll(int fd, const char* data, size_t len, int64_t deadlineMs) {
     size_t sent = 0;
     while (sent < len) {
-        if (deadlineExceeded(deadlineMs)) {
+        if (!applyRemainingSocketTimeout(fd, deadlineMs, 5000)) {
             return false;
         }
+#ifdef MSG_NOSIGNAL
+        const ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+#else
         const ssize_t n = send(fd, data + sent, len - sent, 0);
+#endif
         if (n > 0) {
             sent += static_cast<size_t>(n);
         } else if (n < 0 && errno == EINTR) {
@@ -125,7 +222,7 @@ bool readFtpReply(int ctrlFd, int& outCode, std::string& outLine, int64_t deadli
     for (int lineCount = 0; lineCount < 128; ++lineCount) {
         line.clear();
         while (line.size() < 512) {
-            if (deadlineExceeded(deadlineMs)) {
+            if (!applyRemainingSocketTimeout(ctrlFd, deadlineMs, 5000)) {
                 return false;
             }
             const ssize_t n = recv(ctrlFd, &ch, 1, 0);
@@ -244,12 +341,80 @@ bool ftpQuerySize(int ctrlFd,
     return false;
 }
 
+enum class RemoteProbeState : uint8_t {
+    Present = 0,
+    MissingConfirmed = 1,
+    Indeterminate = 2
+};
+
+// Strict 3-state probe (FTP-1): ONLY unambiguous "not found" 550 becomes MissingConfirmed.
+// Permission-denied 550, generic 550, 451, or socket failures are always Indeterminate.
+RemoteProbeState ftpProbeRemote3(int ctrlFd,
+                                 const std::string& remotePath,
+                                 size_t& outSize,
+                                 int64_t deadlineMs) {
+    outSize = 0;
+    bool hasSize = false;
+    int code = 0;
+    std::string reply;
+    const bool ok = ftpQuerySize(ctrlFd, remotePath, hasSize, outSize, code, reply, deadlineMs);
+    if (ok && code == 213 && hasSize) {
+        return RemoteProbeState::Present;
+    }
+    if (code == 550 && !containsPermissionHint(reply) && containsMissingHint(reply)) {
+        outSize = 0;
+        return RemoteProbeState::MissingConfirmed;
+    }
+    outSize = 0;
+    return RemoteProbeState::Indeterminate;
+}
+
+enum class FtpRenameOutcome : uint8_t {
+    Success = 0,
+    RejectedBeforeMove = 1,
+    RejectedAtTarget = 2,
+    UncertainIo = 3
+};
+
+FtpRenameOutcome ftpRenameDetailed(int ctrlFd,
+                                   const std::string& from,
+                                   const std::string& to,
+                                   int64_t deadlineMs) {
+    int code = 0;
+    std::string reply;
+    if (!sendFtpCmd(ctrlFd, "RNFR " + from, code, reply, deadlineMs)) {
+        return FtpRenameOutcome::UncertainIo;
+    }
+    if (code != 350) {
+        return FtpRenameOutcome::RejectedBeforeMove;
+    }
+    if (!sendFtpCmd(ctrlFd, "RNTO " + to, code, reply, deadlineMs)) {
+        return FtpRenameOutcome::UncertainIo;
+    }
+    return (code == 250) ? FtpRenameOutcome::Success : FtpRenameOutcome::RejectedAtTarget;
+}
+
+bool ftpDeleteChecked(int ctrlFd, const std::string& path, int64_t deadlineMs) {
+    int code = 0;
+    std::string reply;
+    if (!sendFtpCmd(ctrlFd, "DELE " + path, code, reply, deadlineMs)) {
+        return false;
+    }
+    return code == 250;
+}
+
+void ftpDeleteBestEffort(int ctrlFd, const std::string& path, int64_t deadlineMs) {
+    (void)ftpDeleteChecked(ctrlFd, path, deadlineMs);
+}
+
 bool uploadFileViaFtp(int ctrlFd,
                       const char* localPath,
                       size_t expectedLocalSize,
                       const std::string& remotePath,
                       int64_t deadlineMs,
+                      uint64_t& outHash,
                       std::string& outErr) {
+    outHash = fnv1aInit();
     std::ifstream in(localPath, std::ios::binary);
     if (!in.is_open()) {
         outErr = std::string("Cannot open bundled file: ") + localPath;
@@ -269,7 +434,7 @@ bool uploadFileViaFtp(int ctrlFd,
         return false;
     }
 
-    const int dataFd = connectLoopback(dataPort, 8);
+    const int dataFd = connectLoopback(dataPort, 8000, deadlineMs);
     if (dataFd < 0) {
         outErr = "Failed to open FTP data channel on port " + std::to_string(dataPort);
         return false;
@@ -289,6 +454,7 @@ bool uploadFileViaFtp(int ctrlFd,
         in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
         const std::streamsize got = in.gcount();
         if (got > 0) {
+            outHash = fnv1aUpdate(outHash, buf.data(), static_cast<size_t>(got));
             if (!sendAll(dataFd, buf.data(), static_cast<size_t>(got), deadlineMs)) {
                 writeOk = false;
                 break;
@@ -312,7 +478,9 @@ bool uploadMemoryViaFtp(int ctrlFd,
                         const std::string& data,
                         const std::string& remotePath,
                         int64_t deadlineMs,
+                        uint64_t& outHash,
                         std::string& outErr) {
+    outHash = fnv1aUpdate(fnv1aInit(), data.data(), data.size());
     int code = 0;
     std::string reply;
     if (!sendFtpCmd(ctrlFd, "PASV", code, reply, deadlineMs) || code != 227) {
@@ -324,7 +492,7 @@ bool uploadMemoryViaFtp(int ctrlFd,
         outErr = "Invalid PASV reply from GoldHEN FTP";
         return false;
     }
-    const int dataFd = connectLoopback(dataPort, 8);
+    const int dataFd = connectLoopback(dataPort, 8000, deadlineMs);
     if (dataFd < 0) {
         outErr = "Failed to open FTP data channel on port " + std::to_string(dataPort);
         return false;
@@ -376,7 +544,7 @@ FtpDownloadResult downloadFileViaFtpStrict(int ctrlFd,
         res.error = "Invalid PASV reply from GoldHEN FTP";
         return res;
     }
-    const int dataFd = connectLoopback(dataPort, 5);
+    const int dataFd = connectLoopback(dataPort, 5000, deadlineMs);
     if (dataFd < 0) {
         res.error = "Failed to open FTP data channel on port " + std::to_string(dataPort);
         return res;
@@ -410,7 +578,7 @@ FtpDownloadResult downloadFileViaFtpStrict(int ctrlFd,
     bool ioErr = false;
     bool overflow = false;
     while (true) {
-        if (deadlineExceeded(deadlineMs)) {
+        if (!applyRemainingSocketTimeout(dataFd, deadlineMs, 5000)) {
             ioErr = true;
             break;
         }
@@ -456,28 +624,37 @@ FtpDownloadResult downloadFileViaFtpStrict(int ctrlFd,
     return res;
 }
 
-bool ftpRenameChecked(int ctrlFd, const std::string& from, const std::string& to, int64_t deadlineMs) {
-    int code = 0;
-    std::string reply;
-    if (!sendFtpCmd(ctrlFd, "RNFR " + from, code, reply, deadlineMs) || code != 350) {
-        return false;
+std::string parentDirOf(const std::string& path) {
+    const size_t slash = path.rfind('/');
+    if (slash == std::string::npos || slash == 0) {
+        return "";
     }
-    return sendFtpCmd(ctrlFd, "RNTO " + to, code, reply, deadlineMs) && code == 250;
-}
-
-void ftpDeleteBestEffort(int ctrlFd, const std::string& path, int64_t deadlineMs) {
-    int code = 0;
-    std::string reply;
-    (void)sendFtpCmd(ctrlFd, "DELE " + path, code, reply, deadlineMs);
+    return path.substr(0, slash);
 }
 
 struct StagedSwap {
     std::string target;
     std::string tmpPath;
     std::string bakPath;
+    size_t expectedSize = 0;
+    uint64_t expectedHash = 0;
+    bool checkOriginHash = false;
+    bool checkOriginExistence = false;
+    bool expectedInitialTargetExists = false;
+    bool expectedInitialBakExists = false;
+    size_t originExpectedSize = 0;
+    uint64_t originExpectedHash = 0;
+    bool verifyFinalHash = false;
     bool hadOriginal = false;
+    size_t origSize = 0;
+    bool hadPreExistingBak = false;
+    size_t preBakSize = 0;
     bool movedToBak = false;
+    bool bakUncertain = false;
     bool promoted = false;
+    bool promoteRejected = false;
+    bool promoteUncertain = false;
+    bool restoredFromBak = false;
 };
 
 }  // namespace
@@ -575,13 +752,40 @@ std::string mergeGoldHenPluginsIni(const std::string& existingIni, const std::st
     return out;
 }
 
+DaemonInstallReceipt readInstalledDaemonReceipt(const char* markerPath) {
+    DaemonInstallReceipt rec;
+    if (!markerPath || !*markerPath) {
+        return rec;
+    }
+    std::ifstream in(markerPath);
+    if (!in.is_open()) {
+        return rec;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string trimmed = trimWhitespace(line);
+        constexpr const char* kVerPrefix = "VERSION=";
+        constexpr const char* kInstPrefix = "INSTANCE=";
+        if (trimmed.rfind(kVerPrefix, 0) == 0) {
+            rec.version = trimWhitespace(trimmed.substr(std::strlen(kVerPrefix)));
+        } else if (trimmed.rfind(kInstPrefix, 0) == 0) {
+            rec.instanceId = trimWhitespace(trimmed.substr(std::strlen(kInstPrefix)));
+        }
+    }
+    return rec;
+}
+
+std::string readInstalledDaemonReceiptVersion(const char* markerPath) {
+    return readInstalledDaemonReceipt(markerPath).version;
+}
+
 FtpDownloadResult ftpDownloadFromLoopback(uint16_t port,
                                           const std::string& remotePath,
                                           size_t maxBytes,
                                           int totalTimeoutSec) {
     FtpDownloadResult res;
     const int64_t deadlineMs = nowMonotonicMs() + static_cast<int64_t>(totalTimeoutSec) * 1000LL;
-    const int ctrlFd = connectLoopback(port, 5);
+    const int ctrlFd = connectLoopback(port, 5000, deadlineMs);
     if (ctrlFd < 0) {
         res.error = "Loopback FTP connection failed";
         return res;
@@ -605,11 +809,14 @@ FtpDownloadResult ftpDownloadFromLoopback(uint16_t port,
     return res;
 }
 
-bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish) {
+bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
+                               std::string& outMessage,
+                               bool spanish,
+                               const std::atomic<bool>* cancelFlag) {
     size_t binSize = 0;
     size_t sfoSize = 0;
-    if (!fileSizeOk(kBundledDaemonBin, 16u * 1024u, binSize) ||
-        !fileSizeOk(kBundledDaemonSfo, 64u, sfoSize)) {
+    if (!fileSizeOk(spec.localDaemonBin.c_str(), 1u, binSize) ||
+        !fileSizeOk(spec.localDaemonSfo.c_str(), 1u, sfoSize)) {
         outMessage = spanish
             ? "Este PKG no incluye los archivos del daemon (/app0/assets/daemon)."
             : "Bundled daemon files missing in /app0/assets/daemon.";
@@ -618,26 +825,34 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish) {
     }
 
     size_t pluginSize = 0;
-    const bool hasPlugin = fileSizeOk(kBundledPluginBin, 1024u, pluginSize);
-    const int64_t deadlineMs = nowMonotonicMs() + 45000LL;
+    const bool hasPlugin = !spec.localPluginBin.empty() &&
+                           fileSizeOk(spec.localPluginBin.c_str(), 1u, pluginSize);
+    const int64_t deadlineMs = nowMonotonicMs() + static_cast<int64_t>(std::max(5, spec.totalTimeoutSec)) * 1000LL;
+    const std::string tmpSuffix =
+        ".psc_tmp_" + std::to_string(nowMonotonicMs()) + "_" + std::to_string(static_cast<long long>(getpid()));
 
-    PSC_LOG_INFO("DMN-INST", "Connecting to GoldHEN FTP (127.0.0.1:2121) to install PSCD00002 (bin=" +
-                             std::to_string(binSize) + "B, sfo=" + std::to_string(sfoSize) +
+    auto isCancelled = [&]() -> bool {
+        return cancelFlag && cancelFlag->load(std::memory_order_acquire);
+    };
+
+    PSC_LOG_INFO("DMN-INST", "Connecting to FTP (127.0.0.1:" + std::to_string(spec.ftpPort) +
+                             ") to install PSCD00002 (bin=" + std::to_string(binSize) +
+                             "B, sfo=" + std::to_string(sfoSize) +
                              "B, prx=" + std::to_string(hasPlugin ? pluginSize : 0u) + "B)");
 
-    const int ctrlFd = connectLoopback(2121, 5);
+    const int ctrlFd = connectLoopback(spec.ftpPort, 5000, deadlineMs);
     if (ctrlFd < 0) {
         outMessage = spanish
             ? "Activa el servidor FTP en GoldHEN (Ajustes -> Enable FTP Server) y pulsa [X] otra vez."
             : "Enable GoldHEN FTP Server (GoldHEN Settings -> Enable FTP) and press [X] again.";
-        PSC_LOG_WARN("DMN-INST", "127.0.0.1:2121 refused: " + outMessage);
+        PSC_LOG_WARN("DMN-INST", "127.0.0.1:" + std::to_string(spec.ftpPort) + " refused: " + outMessage);
         return false;
     }
 
     int code = 0;
     std::string reply;
     std::vector<StagedSwap> swaps;
-    auto fail = [&](const std::string& err) {
+    auto failBeforeSwap = [&](const std::string& err) {
         for (const auto& sw : swaps) {
             ftpDeleteBestEffort(ctrlFd, sw.tmpPath, deadlineMs);
         }
@@ -650,121 +865,425 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish) {
 
     std::string loginErr;
     if (!ftpLogin(ctrlFd, deadlineMs, loginErr)) {
-        return fail(loginErr);
+        return failBeforeSwap(loginErr);
     }
 
-    // Mount /system read-write via GoldHEN's built-in MTRW command (firmware-agnostic).
-    if (!sendFtpCmd(ctrlFd, "MTRW", code, reply, deadlineMs) || (code < 200 || code >= 300)) {
-        PSC_LOG_WARN("DMN-INST", "MTRW returned code=" + std::to_string(code) + " (" + reply + "), continuing...");
+    if (spec.sendMtrw) {
+        if (!sendFtpCmd(ctrlFd, "MTRW", code, reply, deadlineMs) || (code < 200 || code >= 300)) {
+            PSC_LOG_WARN("DMN-INST", "MTRW returned code=" + std::to_string(code) + " (" + reply + "), continuing...");
+        }
     }
 
     if (!sendFtpCmd(ctrlFd, "TYPE I", code, reply, deadlineMs) || code != 200) {
-        return fail("FTP TYPE I rejected (" + std::to_string(code) + ")");
+        return failBeforeSwap("FTP TYPE I rejected (" + std::to_string(code) + ")");
     }
 
     // Ensure target directories exist (ignore 550 if already created).
-    (void)sendFtpCmd(ctrlFd, "MKD /system/vsh/app/PSCD00002", code, reply, deadlineMs);
-    (void)sendFtpCmd(ctrlFd, "MKD /system/vsh/app/PSCD00002/sce_sys", code, reply, deadlineMs);
+    if (!spec.remoteDaemonDir.empty()) {
+        (void)sendFtpCmd(ctrlFd, "MKD " + spec.remoteDaemonDir, code, reply, deadlineMs);
+    }
+    const std::string sfoDir = parentDirOf(spec.remoteDaemonSfo);
+    if (!sfoDir.empty() && sfoDir != spec.remoteDaemonDir) {
+        (void)sendFtpCmd(ctrlFd, "MKD " + sfoDir, code, reply, deadlineMs);
+    }
 
-    // Stage daemon files into .psc_tmp first (FTP-2).
-    const std::string daemonBinTarget = "/system/vsh/app/PSCD00002/eboot.bin";
-    const std::string daemonSfoTarget = "/system/vsh/app/PSCD00002/sce_sys/param.sfo";
-    swaps.push_back(StagedSwap{daemonBinTarget, daemonBinTarget + ".psc_tmp", daemonBinTarget + ".psc_bak"});
-    swaps.push_back(StagedSwap{daemonSfoTarget, daemonSfoTarget + ".psc_tmp", daemonSfoTarget + ".psc_bak"});
+    swaps.push_back(StagedSwap{
+        spec.remoteDaemonBin, spec.remoteDaemonBin + tmpSuffix, spec.remoteDaemonBin + ".psc_bak", binSize
+    });
+    swaps.push_back(StagedSwap{
+        spec.remoteDaemonSfo, spec.remoteDaemonSfo + tmpSuffix, spec.remoteDaemonSfo + ".psc_bak", sfoSize
+    });
 
     std::string upErr;
-    if (!uploadFileViaFtp(ctrlFd, kBundledDaemonBin, binSize, swaps[0].tmpPath, deadlineMs, upErr)) {
-        return fail(upErr);
+    if (!uploadFileViaFtp(ctrlFd, spec.localDaemonBin.c_str(), binSize, swaps[0].tmpPath, deadlineMs, swaps[0].expectedHash, upErr)) {
+        return failBeforeSwap(upErr);
     }
-    if (!uploadFileViaFtp(ctrlFd, kBundledDaemonSfo, sfoSize, swaps[1].tmpPath, deadlineMs, upErr)) {
-        return fail(upErr);
+    if (!uploadFileViaFtp(ctrlFd, spec.localDaemonSfo.c_str(), sfoSize, swaps[1].tmpPath, deadlineMs, swaps[1].expectedHash, upErr)) {
+        return failBeforeSwap(upErr);
     }
 
     std::string mergedIni;
     bool updatePluginsIni = false;
+    bool iniOriginFromBackupOnly = false;
+    bool iniHadOrigin = false;
+    size_t iniOriginSize = 0;
+    uint64_t iniOriginHash = 0;
     if (hasPlugin) {
-        (void)sendFtpCmd(ctrlFd, "MKD /data/GoldHEN", code, reply, deadlineMs);
-        (void)sendFtpCmd(ctrlFd, "MKD /data/GoldHEN/plugins", code, reply, deadlineMs);
-
-        // Strictly read existing plugins.ini BEFORE touching any file (FTP-1 / FTP-3).
-        const FtpDownloadResult iniDl = downloadFileViaFtpStrict(
-            ctrlFd, kRemotePluginsIni, kMaxPluginsIniBytes, deadlineMs);
-        if (iniDl.status == FtpDownloadStatus::Error) {
-            return fail(spanish
-                ? ("No se pudo leer plugins.ini de forma segura: " + iniDl.error)
-                : ("Could not safely read plugins.ini: " + iniDl.error));
+        const std::string pluginRoot = parentDirOf(spec.remotePluginDir);
+        if (!pluginRoot.empty()) {
+            (void)sendFtpCmd(ctrlFd, "MKD " + pluginRoot, code, reply, deadlineMs);
         }
-        const std::string existingIni =
-            (iniDl.status == FtpDownloadStatus::Complete) ? iniDl.data : "";
-        mergedIni = mergeGoldHenPluginsIni(existingIni, kInstalledAudioPluginPath);
+        if (!spec.remotePluginDir.empty()) {
+            (void)sendFtpCmd(ctrlFd, "MKD " + spec.remotePluginDir, code, reply, deadlineMs);
+        }
+
+        // Resolve plugins.ini origin from BOTH active file and recoverable backup BEFORE merging (FTP-1).
+        const std::string iniBakPath = spec.remotePluginsIni + ".psc_bak";
+        size_t iniSz = 0;
+        size_t iniBakSz = 0;
+        const RemoteProbeState iniState = ftpProbeRemote3(ctrlFd, spec.remotePluginsIni, iniSz, deadlineMs);
+        if (iniState == RemoteProbeState::Indeterminate) {
+            return failBeforeSwap(spanish
+                ? "Estado ambiguo de plugins.ini; instalacion cancelada sin cambios."
+                : "Indeterminate plugins.ini state; install aborted without mutation.");
+        }
+        const RemoteProbeState iniBakState = ftpProbeRemote3(ctrlFd, iniBakPath, iniBakSz, deadlineMs);
+        if (iniBakState == RemoteProbeState::Indeterminate) {
+            return failBeforeSwap(spanish
+                ? "Estado ambiguo de plugins.ini.psc_bak; instalacion cancelada sin cambios."
+                : "Indeterminate plugins.ini.psc_bak state; install aborted without mutation.");
+        }
+
+        std::string existingIni;
+        if (iniState == RemoteProbeState::Present) {
+            const FtpDownloadResult iniDl = downloadFileViaFtpStrict(
+                ctrlFd, spec.remotePluginsIni, kMaxPluginsIniBytes, deadlineMs);
+            if (iniDl.status != FtpDownloadStatus::Complete) {
+                return failBeforeSwap(spanish
+                    ? ("No se pudo leer plugins.ini de forma segura: " + iniDl.error)
+                    : ("Could not safely read plugins.ini: " + iniDl.error));
+            }
+            existingIni = iniDl.data;
+            iniHadOrigin = true;
+            iniOriginSize = existingIni.size();
+            iniOriginHash = fnv1aUpdate(fnv1aInit(), existingIni.data(), existingIni.size());
+        } else if (iniBakState == RemoteProbeState::Present) {
+            const FtpDownloadResult bakDl = downloadFileViaFtpStrict(
+                ctrlFd, iniBakPath, kMaxPluginsIniBytes, deadlineMs);
+            if (bakDl.status != FtpDownloadStatus::Complete) {
+                return failBeforeSwap(spanish
+                    ? ("No se pudo leer plugins.ini.psc_bak de forma segura: " + bakDl.error)
+                    : ("Could not safely read plugins.ini.psc_bak: " + bakDl.error));
+            }
+            existingIni = bakDl.data;
+            iniHadOrigin = true;
+            iniOriginFromBackupOnly = true;
+            iniOriginSize = existingIni.size();
+            iniOriginHash = fnv1aUpdate(fnv1aInit(), existingIni.data(), existingIni.size());
+        }
+
+        mergedIni = mergeGoldHenPluginsIni(existingIni, spec.remotePluginBin);
         if (mergedIni.size() > kMaxPluginsIniBytes) {
-            return fail(spanish
+            return failBeforeSwap(spanish
                 ? "plugins.ini excederia el limite de 64 KiB; instalacion cancelada."
                 : "Merged plugins.ini would exceed 64 KiB limit; install aborted.");
         }
-        updatePluginsIni = (iniDl.status == FtpDownloadStatus::MissingConfirmed) || (mergedIni != existingIni);
+        updatePluginsIni = (!iniHadOrigin) || (mergedIni != existingIni);
 
-        const std::string prxTarget = kInstalledAudioPluginPath;
-        swaps.push_back(StagedSwap{prxTarget, prxTarget + ".psc_tmp", prxTarget + ".psc_bak"});
-        if (!uploadFileViaFtp(ctrlFd, kBundledPluginBin, pluginSize, swaps.back().tmpPath, deadlineMs, upErr)) {
-            return fail(upErr);
+        swaps.push_back(StagedSwap{
+            spec.remotePluginBin, spec.remotePluginBin + tmpSuffix, spec.remotePluginBin + ".psc_bak", pluginSize
+        });
+        if (!uploadFileViaFtp(ctrlFd, spec.localPluginBin.c_str(), pluginSize, swaps.back().tmpPath,
+                              deadlineMs, swaps.back().expectedHash, upErr)) {
+            return failBeforeSwap(upErr);
         }
         if (updatePluginsIni) {
-            const std::string iniTarget = kRemotePluginsIni;
-            swaps.push_back(StagedSwap{iniTarget, iniTarget + ".psc_tmp", iniTarget + ".psc_bak"});
-            if (!uploadMemoryViaFtp(ctrlFd, mergedIni, swaps.back().tmpPath, deadlineMs, upErr)) {
-                return fail(upErr);
+            StagedSwap iniSwap;
+            iniSwap.target = spec.remotePluginsIni;
+            iniSwap.tmpPath = spec.remotePluginsIni + tmpSuffix;
+            iniSwap.bakPath = iniBakPath;
+            iniSwap.expectedSize = mergedIni.size();
+            iniSwap.checkOriginHash = iniHadOrigin;
+            iniSwap.checkOriginExistence = true;
+            iniSwap.expectedInitialTargetExists = (iniState == RemoteProbeState::Present);
+            iniSwap.expectedInitialBakExists = (iniBakState == RemoteProbeState::Present);
+            iniSwap.originExpectedSize = iniOriginSize;
+            iniSwap.originExpectedHash = iniOriginHash;
+            iniSwap.verifyFinalHash = true;
+            swaps.push_back(std::move(iniSwap));
+            if (!uploadMemoryViaFtp(ctrlFd, mergedIni, swaps.back().tmpPath, deadlineMs, swaps.back().expectedHash, upErr)) {
+                return failBeforeSwap(upErr);
             }
         }
     }
 
-    // Checked backup + promote + reverse rollback on any failure (FTP-2).
+    // Verify every staged temp matches expected size BEFORE touching any target (FTP-1).
+    for (const auto& sw : swaps) {
+        size_t tmpSz = 0;
+        if (ftpProbeRemote3(ctrlFd, sw.tmpPath, tmpSz, deadlineMs) != RemoteProbeState::Present ||
+            tmpSz != sw.expectedSize) {
+            return failBeforeSwap("Staged temp verification failed for " + sw.tmpPath);
+        }
+    }
+
+    if (isCancelled()) {
+        return failBeforeSwap(spanish ? "Instalacion cancelada antes de promover." : "Install cancelled before promote.");
+    }
+
+    // COMPLETE read-only inventory across ALL swaps BEFORE the first mutation (FTP-1).
+    for (auto& sw : swaps) {
+        size_t origSz = 0;
+        const RemoteProbeState tState = ftpProbeRemote3(ctrlFd, sw.target, origSz, deadlineMs);
+        if (tState == RemoteProbeState::Indeterminate) {
+            return failBeforeSwap("Indeterminate target state for " + sw.target + "; aborted before mutation");
+        }
+        size_t bakSz = 0;
+        const RemoteProbeState bState = ftpProbeRemote3(ctrlFd, sw.bakPath, bakSz, deadlineMs);
+        if (bState == RemoteProbeState::Indeterminate) {
+            return failBeforeSwap("Indeterminate backup state for " + sw.bakPath + "; aborted before mutation");
+        }
+        sw.hadOriginal = (tState == RemoteProbeState::Present);
+        sw.origSize = origSz;
+        sw.hadPreExistingBak = (bState == RemoteProbeState::Present);
+        sw.preBakSize = bakSz;
+    }
+
+    auto verifyRemoteFileHash = [&](const std::string& path,
+                                    size_t expectedSz,
+                                    uint64_t expectedH) -> bool {
+        if (expectedSz > kMaxPluginsIniBytes) {
+            return false;
+        }
+        const FtpDownloadResult dl = downloadFileViaFtpStrict(ctrlFd, path, kMaxPluginsIniBytes, deadlineMs);
+        if (dl.status != FtpDownloadStatus::Complete || dl.data.size() != expectedSz) {
+            return false;
+        }
+        const uint64_t h = fnv1aUpdate(fnv1aInit(), dl.data.data(), dl.data.size());
+        return h == expectedH;
+    };
+
+    // Verify plugins.ini existence & origin have NOT changed between initial read and swap (FTP-1).
+    for (const auto& sw : swaps) {
+        if (sw.checkOriginExistence &&
+            (sw.hadOriginal != sw.expectedInitialTargetExists ||
+             sw.hadPreExistingBak != sw.expectedInitialBakExists)) {
+            return failBeforeSwap("Origin existence changed before promote for " + sw.target);
+        }
+        if (!sw.checkOriginHash) {
+            continue;
+        }
+        if (sw.hadOriginal) {
+            if (!verifyRemoteFileHash(sw.target, sw.originExpectedSize, sw.originExpectedHash)) {
+                return failBeforeSwap("Origin file changed before promote for " + sw.target);
+            }
+        } else if (sw.hadPreExistingBak) {
+            if (!verifyRemoteFileHash(sw.bakPath, sw.originExpectedSize, sw.originExpectedHash)) {
+                return failBeforeSwap("Origin backup changed before promote for " + sw.bakPath);
+            }
+        }
+    }
+
+    // If a prior interrupted install left a backup without a target, restore it BEFORE mutating any other file.
+    for (auto& sw : swaps) {
+        if (!sw.hadOriginal && sw.hadPreExistingBak) {
+            if (ftpRenameDetailed(ctrlFd, sw.bakPath, sw.target, deadlineMs) != FtpRenameOutcome::Success) {
+                return failBeforeSwap("Existing backup could not be restored for " + sw.target);
+            }
+            sw.hadOriginal = true;
+            sw.origSize = sw.preBakSize;
+            sw.hadPreExistingBak = false;
+        }
+    }
+    if (hasPlugin && iniOriginFromBackupOnly && !updatePluginsIni) {
+        // Backup already contained our plugin entry while active plugins.ini was missing:
+        // verify active plugins.ini was NOT created concurrently before restoring backup.
+        size_t activeIniSz = 0;
+        if (ftpProbeRemote3(ctrlFd, spec.remotePluginsIni, activeIniSz, deadlineMs) != RemoteProbeState::MissingConfirmed) {
+            return failBeforeSwap("Active plugins.ini appeared or became ambiguous before backup restore");
+        }
+        const std::string iniBakPath = spec.remotePluginsIni + ".psc_bak";
+        if (!verifyRemoteFileHash(iniBakPath, iniOriginSize, iniOriginHash)) {
+            return failBeforeSwap("plugins.ini.psc_bak changed before restore");
+        }
+        if (ftpRenameDetailed(ctrlFd, iniBakPath, spec.remotePluginsIni, deadlineMs) != FtpRenameOutcome::Success) {
+            return failBeforeSwap("Could not restore plugins.ini.psc_bak to plugins.ini");
+        }
+    }
+
+    if (isCancelled()) {
+        return failBeforeSwap(spanish ? "Instalacion cancelada antes de promover." : "Install cancelled before promote.");
+    }
+
+    // Checked backup + promote + verifying rollback on any failure (FTP-1 / FTP-2).
     bool swapFailed = false;
     std::string swapErr;
     for (auto& sw : swaps) {
-        ftpDeleteBestEffort(ctrlFd, sw.bakPath, deadlineMs);
-        bool hasOrig = false;
-        size_t origSz = 0;
-        int sc = 0;
-        std::string sr;
-        if (ftpQuerySize(ctrlFd, sw.target, hasOrig, origSz, sc, sr, deadlineMs) && hasOrig) {
-            sw.hadOriginal = true;
-            if (!ftpRenameChecked(ctrlFd, sw.target, sw.bakPath, deadlineMs)) {
+        if (sw.hadOriginal) {
+            if (sw.hadPreExistingBak) {
+                if (!ftpDeleteChecked(ctrlFd, sw.bakPath, deadlineMs)) {
+                    swapFailed = true;
+                    swapErr = "Could not clear stale backup for " + sw.target;
+                    break;
+                }
+                sw.hadPreExistingBak = false;
+            }
+            const FtpRenameOutcome bakOut = ftpRenameDetailed(ctrlFd, sw.target, sw.bakPath, deadlineMs);
+            if (bakOut != FtpRenameOutcome::Success) {
+                if (bakOut == FtpRenameOutcome::UncertainIo) {
+                    sw.bakUncertain = true;
+                }
                 swapFailed = true;
-                swapErr = "Backup rename failed for " + sw.target;
+                swapErr = "Backup rename failed/uncertain for " + sw.target;
                 break;
             }
             sw.movedToBak = true;
         }
-        if (!ftpRenameChecked(ctrlFd, sw.tmpPath, sw.target, deadlineMs)) {
+        const FtpRenameOutcome promOut = ftpRenameDetailed(ctrlFd, sw.tmpPath, sw.target, deadlineMs);
+        if (promOut != FtpRenameOutcome::Success) {
+            if (promOut == FtpRenameOutcome::UncertainIo) {
+                sw.promoteUncertain = true;
+            } else {
+                sw.promoteRejected = true;
+            }
             swapFailed = true;
-            swapErr = "Promote rename failed for " + sw.target;
+            swapErr = "Promote rename failed/uncertain for " + sw.target;
             break;
         }
         sw.promoted = true;
     }
 
-    if (swapFailed) {
-        for (size_t i = swaps.size(); i > 0; --i) {
-            const auto& sw = swaps[i - 1];
-            if (sw.promoted) {
-                ftpDeleteBestEffort(ctrlFd, sw.target, deadlineMs);
+    // Verify promoted hash-tracked files (plugins.ini) BEFORE deleting any backup (FTP-1).
+    if (!swapFailed) {
+        for (const auto& sw : swaps) {
+            if (sw.verifyFinalHash && !verifyRemoteFileHash(sw.target, sw.expectedSize, sw.expectedHash)) {
+                swapFailed = true;
+                swapErr = "Final content verification failed for " + sw.target;
+                break;
             }
-            if (sw.movedToBak && sw.hadOriginal) {
-                (void)ftpRenameChecked(ctrlFd, sw.bakPath, sw.target, deadlineMs);
-            }
-            ftpDeleteBestEffort(ctrlFd, sw.tmpPath, deadlineMs);
         }
-        (void)sendFtpCmd(ctrlFd, "QUIT", code, reply, deadlineMs);
-        close(ctrlFd);
-        outMessage = swapErr;
-        PSC_LOG_ERROR("DMN-INST", "Rolled back install after error: " + swapErr);
+    }
+
+    if (swapFailed) {
+        const int64_t rbDeadline = nowMonotonicMs() + static_cast<int64_t>(std::max(2, spec.rollbackTimeoutSec)) * 1000LL;
+        int rbFd = ctrlFd;
+        bool rbReconnected = false;
+        auto probeOrReconnect3 = [&](const std::string& p, size_t& sz) -> RemoteProbeState {
+            RemoteProbeState st = ftpProbeRemote3(rbFd, p, sz, rbDeadline);
+            if (st != RemoteProbeState::Indeterminate) {
+                return st;
+            }
+            if (!rbReconnected && !deadlineExceeded(rbDeadline)) {
+                rbReconnected = true;
+                const int newFd = connectLoopback(spec.ftpPort, 3000, rbDeadline);
+                if (newFd >= 0) {
+                    std::string rbLoginErr;
+                    if (ftpLogin(newFd, rbDeadline, rbLoginErr)) {
+                        int rc = 0;
+                        std::string rr;
+                        if (spec.sendMtrw) {
+                            (void)sendFtpCmd(newFd, "MTRW", rc, rr, rbDeadline);
+                        }
+                        (void)sendFtpCmd(newFd, "TYPE I", rc, rr, rbDeadline);
+                        close(rbFd);
+                        rbFd = newFd;
+                        return ftpProbeRemote3(rbFd, p, sz, rbDeadline);
+                    }
+                    close(newFd);
+                }
+            }
+            return RemoteProbeState::Indeterminate;
+        };
+
+        auto matchesStagedContent = [&](const StagedSwap& sw, size_t remoteSz) -> bool {
+            if (remoteSz != sw.expectedSize) {
+                return false;
+            }
+            if (remoteSz > 64u * 1024u) {
+                return false;
+            }
+            const FtpDownloadResult dl = downloadFileViaFtpStrict(rbFd, sw.target, 64u * 1024u, rbDeadline);
+            if (dl.status != FtpDownloadStatus::Complete || dl.data.size() != sw.expectedSize) {
+                return false;
+            }
+            const uint64_t h = fnv1aUpdate(fnv1aInit(), dl.data.data(), dl.data.size());
+            return h == sw.expectedHash;
+        };
+
+        bool allVerified = true;
+        for (size_t i = swaps.size(); i > 0; --i) {
+            auto& sw = swaps[i - 1];
+            size_t targetSz = 0;
+            size_t bakSz = 0;
+            const RemoteProbeState tState = probeOrReconnect3(sw.target, targetSz);
+            const RemoteProbeState bState = probeOrReconnect3(sw.bakPath, bakSz);
+            if (tState == RemoteProbeState::Indeterminate || bState == RemoteProbeState::Indeterminate) {
+                allVerified = false;
+                continue;
+            }
+            if (sw.hadOriginal) {
+                if (bState == RemoteProbeState::Present) {
+                    if (tState == RemoteProbeState::Present) {
+                        // Backup is confirmed safe; only delete target if we actually promoted/uncertain-moved.
+                        if (sw.promoted || sw.promoteUncertain || sw.bakUncertain) {
+                            if (!ftpDeleteChecked(rbFd, sw.target, rbDeadline)) {
+                                allVerified = false;
+                                continue;
+                            }
+                        } else {
+                            // Never deleted original when promote was never attempted.
+                            allVerified = false;
+                            continue;
+                        }
+                    }
+                    if (ftpRenameDetailed(rbFd, sw.bakPath, sw.target, rbDeadline) == FtpRenameOutcome::Success) {
+                        sw.restoredFromBak = true;
+                    } else {
+                        allVerified = false;
+                    }
+                } else {
+                    // Backup confirmed absent: NEVER delete target!
+                    // If the original was moved (or possibly moved) without confirmed restoration, rollback is INCOMPLETE.
+                    if (sw.movedToBak || sw.promoted || sw.bakUncertain || sw.promoteUncertain) {
+                        allVerified = false;
+                    } else if (tState != RemoteProbeState::Present) {
+                        allVerified = false;
+                    }
+                }
+            } else {
+                // Target had no original before this transaction.
+                if (sw.promoteRejected) {
+                    // Promote was explicitly rejected; do NOT delete whatever occupies target.
+                } else if (tState == RemoteProbeState::Present &&
+                           (sw.promoted || (sw.promoteUncertain && matchesStagedContent(sw, targetSz)))) {
+                    if (!ftpDeleteChecked(rbFd, sw.target, rbDeadline)) {
+                        allVerified = false;
+                    }
+                } else if (sw.promoteUncertain && tState == RemoteProbeState::Present) {
+                    // Cannot prove target came from us: do NOT delete it and mark rollback unverified.
+                    allVerified = false;
+                }
+            }
+            ftpDeleteBestEffort(rbFd, sw.tmpPath, rbDeadline);
+        }
+
+        // Final verification pass over EVERY swap target and backup (FTP-1).
+        for (const auto& sw : swaps) {
+            size_t tSz = 0;
+            size_t bSz = 0;
+            const RemoteProbeState tState = probeOrReconnect3(sw.target, tSz);
+            const RemoteProbeState bState = probeOrReconnect3(sw.bakPath, bSz);
+            if (sw.hadOriginal) {
+                if ((sw.movedToBak || sw.promoted || sw.bakUncertain || sw.promoteUncertain) &&
+                    !sw.restoredFromBak) {
+                    allVerified = false;
+                } else if (tState != RemoteProbeState::Present || bState != RemoteProbeState::MissingConfirmed) {
+                    allVerified = false;
+                } else if (sw.origSize > 0 && tSz != sw.origSize) {
+                    allVerified = false;
+                }
+            } else {
+                if (tState != RemoteProbeState::MissingConfirmed) {
+                    allVerified = false;
+                }
+            }
+        }
+
+        (void)sendFtpCmd(rbFd, "QUIT", code, reply, rbDeadline);
+        close(rbFd);
+        outMessage = allVerified
+            ? (swapErr + " (rollback verified)")
+            : (swapErr + " (rollback INCOMPLETE — reinstall required)");
+        PSC_LOG_ERROR("DMN-INST", allVerified
+            ? ("Rolled back install verified after error: " + swapErr)
+            : ("Rollback incomplete — reinstall required: " + swapErr));
         return false;
     }
 
-    (void)sendFtpCmd(ctrlFd, "SITE CHMOD 755 " + daemonBinTarget, code, reply, deadlineMs);
-    if (hasPlugin) {
-        (void)sendFtpCmd(ctrlFd, std::string("SITE CHMOD 755 ") + kInstalledAudioPluginPath, code, reply, deadlineMs);
+    if (spec.sendChmod) {
+        (void)sendFtpCmd(ctrlFd, "SITE CHMOD 755 " + spec.remoteDaemonBin, code, reply, deadlineMs);
+        if (hasPlugin) {
+            (void)sendFtpCmd(ctrlFd, "SITE CHMOD 755 " + spec.remotePluginBin, code, reply, deadlineMs);
+        }
     }
     for (const auto& sw : swaps) {
         if (sw.movedToBak) {
@@ -774,11 +1293,20 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish) {
     (void)sendFtpCmd(ctrlFd, "QUIT", code, reply, deadlineMs);
     close(ctrlFd);
 
-    // Persist a sandbox-visible marker in /data/pscordia/.
-    mkdir("/data/pscordia", 0777);
-    {
-        std::ofstream marker(kDaemonInstalledMarkerPath, std::ios::trunc);
+    // Persist a sandbox-visible verified receipt with VERSION= (UPD-2).
+    if (!spec.markerPath.empty()) {
+        const std::string markerDir = parentDirOf(spec.markerPath);
+        if (!markerDir.empty()) {
+            mkdir(markerDir.c_str(), 0777);
+        }
+        std::ofstream marker(spec.markerPath, std::ios::trunc);
         if (marker.is_open()) {
+            if (!spec.versionTag.empty()) {
+                marker << "VERSION=" << spec.versionTag << "\n";
+            }
+            if (!spec.instanceId.empty()) {
+                marker << "INSTANCE=" << spec.instanceId << "\n";
+            }
             marker << "PSCD00002=" << binSize << "\n";
             if (hasPlugin) {
                 marker << "PRX=" << pluginSize << "\n";
@@ -797,42 +1325,68 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish) {
     return true;
 }
 
+bool installBundledDaemonViaGoldHenFtp(std::string& outMessage,
+                                       bool spanish,
+                                       const std::atomic<bool>* cancelFlag,
+                                       const std::string& installedOnInstanceId) {
+    size_t binSize = 0;
+    size_t sfoSize = 0;
+    if (!fileSizeOk(kBundledDaemonBin, 16u * 1024u, binSize) ||
+        !fileSizeOk(kBundledDaemonSfo, 64u, sfoSize)) {
+        outMessage = spanish
+            ? "Este PKG no incluye los archivos del daemon (/app0/assets/daemon)."
+            : "Bundled daemon files missing in /app0/assets/daemon.";
+        PSC_LOG_ERROR("DMN-INST", outMessage);
+        return false;
+    }
+
+    DaemonInstallSpec spec;
+    spec.ftpPort = 2121;
+    spec.localDaemonBin = kBundledDaemonBin;
+    spec.localDaemonSfo = kBundledDaemonSfo;
+    size_t pluginSize = 0;
+    if (fileSizeOk(kBundledPluginBin, 1024u, pluginSize)) {
+        spec.localPluginBin = kBundledPluginBin;
+    }
+    spec.remoteDaemonDir = "/system/vsh/app/PSCD00002";
+    spec.remoteDaemonBin = "/system/vsh/app/PSCD00002/eboot.bin";
+    spec.remoteDaemonSfo = "/system/vsh/app/PSCD00002/sce_sys/param.sfo";
+    spec.remotePluginDir = "/data/GoldHEN/plugins";
+    spec.remotePluginBin = kInstalledAudioPluginPath;
+    spec.remotePluginsIni = kRemotePluginsIni;
+    spec.markerPath = kDaemonInstalledMarkerPath;
+    spec.versionTag = kDaemonBuildVersion;
+    spec.instanceId = installedOnInstanceId;
+    spec.sendMtrw = true;
+    spec.sendChmod = true;
+    spec.totalTimeoutSec = 45;
+    spec.rollbackTimeoutSec = 10;
+
+    return installDaemonViaFtpCustom(spec, outMessage, spanish, cancelFlag);
+}
+
 bool probeDaemonInstalledViaGoldHenFtp(const char* titleId) {
     if (!titleId || !*titleId) {
         return false;
     }
     const int64_t deadlineMs = nowMonotonicMs() + 3000LL;
-    const int ctrlFd = connectLoopback(2121, 1);
+    const int ctrlFd = connectLoopback(2121, 1500, deadlineMs);
     if (ctrlFd < 0) {
         return false;
     }
-
-    bool found = false;
     std::string loginErr;
-    if (ftpLogin(ctrlFd, deadlineMs, loginErr)) {
-        const std::string remoteBin = std::string("/system/vsh/app/") + titleId + "/eboot.bin";
-        bool hasSize = false;
-        size_t sz = 0;
-        int sc = 0;
-        std::string sr;
-        if (ftpQuerySize(ctrlFd, remoteBin, hasSize, sz, sc, sr, deadlineMs) && hasSize && sz > 16384u) {
-            found = true;
-        }
-        int qc = 0;
-        std::string qr;
-        (void)sendFtpCmd(ctrlFd, "QUIT", qc, qr, deadlineMs);
+    if (!ftpLogin(ctrlFd, deadlineMs, loginErr)) {
+        close(ctrlFd);
+        return false;
     }
+    int code = 0;
+    std::string reply;
+    size_t sz = 0;
+    const std::string target = std::string("/system/vsh/app/") + titleId + "/eboot.bin";
+    const RemoteProbeState st = ftpProbeRemote3(ctrlFd, target, sz, deadlineMs);
+    (void)sendFtpCmd(ctrlFd, "QUIT", code, reply, deadlineMs);
     close(ctrlFd);
-
-    if (found) {
-        mkdir("/data/pscordia", 0777);
-        std::ofstream marker(kDaemonInstalledMarkerPath, std::ios::trunc);
-        if (marker.is_open()) {
-            marker << titleId << "=ftp_verified\n";
-        }
-        PSC_LOG_INFO("DMN-INST", std::string("Verified ") + titleId + " via local GoldHEN FTP; wrote marker");
-    }
-    return found;
+    return (st == RemoteProbeState::Present && sz > 16u * 1024u);
 }
 
 }  // namespace pscordia

@@ -92,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           # Derive PS4 param.sfo APP_VER (exact XX.YY format) from vX.Y.Z tag when building a release
-          APP_VER="01.61"
+          APP_VER="01.62"
           if [[ "${{ github.ref_type }}" == "tag" && "${GITHUB_REF_NAME}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
             MAJ=$((10#${BASH_REMATCH[1]}))
             MIN=$((10#${BASH_REMATCH[2]}))

@@ -47,18 +47,26 @@ DaemonRuntime::~DaemonRuntime() {
     stop();
 }
 
-bool DaemonRuntime::start(int32_t userId, bool manageAudio, bool isEmbedded) {
-    if (running_.exchange(true)) {
+bool DaemonRuntime::start(int32_t userId, bool manageAudio, bool isEmbedded, uint16_t ipcPortOverride) {
+    std::lock_guard<std::mutex> lc(lifecycleMutex_);
+    if (running_.load(std::memory_order_acquire)) {
         return true;
+    }
+    // Always join any finished/failed previous worker BEFORE touching instance fields (IPC-1).
+    if (worker_.joinable()) {
+        worker_.join();
     }
     userId_ = userId;
     manageAudio_ = manageAudio;
     isEmbedded_ = isEmbedded;
+    ipcPortOverride_ = ipcPortOverride;
+    stopRequested_.store(false, std::memory_order_release);
+    running_.store(true, std::memory_order_release);
     PSC_LOG_INFO("DAEMON", std::string("Spawning DaemonRuntime worker thread (embedded=") +
                            (isEmbedded_ ? "1" : "0") + ")...");
     if (!worker_.start([this]() { runLoop(); }, 1024u * 1024u)) {
         PSC_LOG_ERROR("DAEMON", "DaemonRuntime worker_.start() failed");
-        running_.store(false);
+        running_.store(false, std::memory_order_release);
         return false;
     }
     PSC_LOG_INFO("DAEMON", "DaemonRuntime worker thread started");
@@ -66,9 +74,10 @@ bool DaemonRuntime::start(int32_t userId, bool manageAudio, bool isEmbedded) {
 }
 
 void DaemonRuntime::stop() {
-    if (!running_.exchange(false)) {
-        return;
-    }
+    std::lock_guard<std::mutex> lc(lifecycleMutex_);
+    stopRequested_.store(true, std::memory_order_release);
+    running_.store(false, std::memory_order_release);
+    // Always join if joinable even when the worker already cleared running_ (IPC-1).
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -106,6 +115,16 @@ void DaemonRuntime::runLoop() {
     state.configLoaded = configOk;
     state.configError = cfgErr;
     state.daveEnabled = DaveSession::isCompiledWithDave();
+    state.daemonVersion = kDaemonBuildVersion;
+    {
+        static std::atomic<uint64_t> gInstSeq{0};
+        const uint64_t seq = gInstSeq.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+        const uint64_t ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        state.daemonInstanceId = std::to_string(ns) + "-" + std::to_string(seq);
+    }
+    state.isEmbedded = isEmbedded_;
 
     std::atomic<bool> notificationsEnabledAtomic{config.notificationsEnabled};
 
@@ -205,7 +224,10 @@ void DaemonRuntime::runLoop() {
         if (!audio->init(userId_, initAudioCfg, true, !isEmbedded_)) {
             PSC_LOG_ERROR("DAEMON", "Ps4Audio::init failed during startup; external audio relay disabled");
         } else if (!isEmbedded_) {
-            audioServer->start(kDefaultAudioBridgePort);
+            if (!audioServer->start(kDefaultAudioBridgePort)) {
+                PSC_LOG_ERROR("DAEMON", "AudioFrameServer failed to bind port " +
+                                        std::to_string(kDefaultAudioBridgePort) + "; will retry");
+            }
             audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
                 return audioServer->publishStereoGrain(pcm, frames);
             });
@@ -709,13 +731,18 @@ void DaemonRuntime::runLoop() {
     }
 
     PSC_LOG_INFO("DAEMON", "[8/8] Starting IpcServer");
-    ipcServer->start(config.ipcPort, [&](int clientFd, const nlohmann::json& cmd) {
+    const uint16_t bindPort = (ipcPortOverride_ != 0) ? ipcPortOverride_ : config.ipcPort;
+    if (!ipcServer->start(bindPort, [&](int clientFd, const nlohmann::json& cmd) {
         std::lock_guard<std::mutex> lk(taskMutex);
         if (taskQueue.size() >= kMaxTaskQueue) {
             return;
         }
         taskQueue.push_back(DaemonTask{clientFd, cmd});
-    });
+    })) {
+        PSC_LOG_ERROR("DAEMON", "IpcServer failed to bind port " + std::to_string(bindPort) + "; stopping daemon");
+        running_.store(false);
+        return;
+    }
 
     // Background live message refresh (keeps DMs & active channels fresh every 4s)
     chatRefreshThread.start([&]() {
@@ -780,8 +807,9 @@ void DaemonRuntime::runLoop() {
     PSC_LOG_INFO("DAEMON", "DaemonRuntime entering main event loop");
     auto lastTelemetry = std::chrono::system_clock::now();
     auto lastGamePoll = lastTelemetry - std::chrono::seconds(5);
+    auto lastAudioServerRetry = lastTelemetry;
 
-    while (running_.load(std::memory_order_relaxed)) {
+    while (running_.load(std::memory_order_relaxed) && !stopRequested_.load(std::memory_order_relaxed)) {
         std::deque<DaemonTask> batch;
         {
             std::lock_guard<std::mutex> lk(taskMutex);
@@ -905,12 +933,16 @@ void DaemonRuntime::runLoop() {
                             PSC_LOG_INFO("DAEMON", ubuf);
                             userId_ = fgUid;
                             const bool prevMute = audio->isMuted();
+                            AudioConfig cfgCopy = config.audio;
+                            cfgCopy.startMuted = prevMute;
                             audio->shutdown();
-                            if (!audio->init(userId_, config.audio, true, !isEmbedded_)) {
+                            if (!audio->init(userId_, cfgCopy, true, !isEmbedded_)) {
                                 PSC_LOG_ERROR("DAEMON", "Ps4Audio::init failed after foreground user change; relay disabled");
                             } else {
-                                audio->setMuted(prevMute);
                                 if (!isEmbedded_) {
+                                    if (!audioServer->start(kDefaultAudioBridgePort)) {
+                                        PSC_LOG_WARN("DAEMON", "AudioFrameServer start failed after foreground user change; will retry");
+                                    }
                                     audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
                                         return audioServer->publishStereoGrain(pcm, frames);
                                     });
@@ -1068,13 +1100,11 @@ void DaemonRuntime::runLoop() {
                 AppConfig newCfg;
                 std::string path, err;
                 if (loadConfigWithFallback(newCfg, path, err)) {
-                    bool audioPortChanged = false;
                     bool tokenChanged = false;
                     AppConfig cfgCopy;
                     ConnectionStatus gwStatusCopy = ConnectionStatus::Disconnected;
                     {
                         std::lock_guard<std::mutex> lk(stateMutex);
-                        audioPortChanged = (newCfg.audio.outputPort != config.audio.outputPort);
                         tokenChanged = (newCfg.token != config.token ||
                                         newCfg.accountType != config.accountType ||
                                         newCfg.gatewayUrl != config.gatewayUrl ||
@@ -1085,7 +1115,9 @@ void DaemonRuntime::runLoop() {
                     }
                     notificationsEnabledAtomic.store(cfgCopy.notificationsEnabled, std::memory_order_relaxed);
                     if (manageAudio_) {
-                        bool forceReopen = audioPortChanged;
+                        // Never tear down a running Ps4Audio on transient OutputHealth::Failed (AUD-4);
+                        // playbackLoop recovers AudioOut non-blockingly without killing the mic.
+                        bool forceReopen = !audio->isRunning();
 #ifdef __PS4__
                         int32_t fgUid = 0;
                         if ((sceUserServiceGetForegroundUser(&fgUid) >= 0 || sceUserServiceGetInitialUser(&fgUid) >= 0) &&
@@ -1101,19 +1133,26 @@ void DaemonRuntime::runLoop() {
 #endif
                         audio->setGainAndVolume(cfgCopy.audio.inputGain, cfgCopy.audio.outputVolume);
                         if (forceReopen) {
-                            PSC_LOG_INFO("DAEMON", std::string("Re-opening Ps4Audio for port=") +
-                                         audioOutPortToString(cfgCopy.audio.outputPort));
+                            PSC_LOG_INFO("DAEMON", std::string("Re-opening Ps4Audio (role=") +
+                                         (isEmbedded_ ? "embedded" : "daemon") + ")");
                             const bool prevMute = audio->isMuted();
+                            cfgCopy.audio.startMuted = prevMute;
                             audio->shutdown();
                             if (audio->init(userId_, cfgCopy.audio, true, !isEmbedded_)) {
-                                audio->setMuted(prevMute);
                                 if (!isEmbedded_) {
+                                    if (!audioServer->start(kDefaultAudioBridgePort)) {
+                                        PSC_LOG_WARN("DAEMON", "AudioFrameServer start failed during reload_config; will retry");
+                                    }
                                     audio->setExternalPlaybackSink([&audioServer](const int16_t* pcm, uint32_t frames) {
                                         return audioServer->publishStereoGrain(pcm, frames);
                                     });
                                 }
                             } else {
                                 PSC_LOG_ERROR("DAEMON", "Failed to reopen Ps4Audio during reload_config");
+                            }
+                        } else if (!isEmbedded_ && !audioServer->isRunning()) {
+                            if (!audioServer->start(kDefaultAudioBridgePort)) {
+                                PSC_LOG_WARN("DAEMON", "AudioFrameServer retry failed during reload_config");
                             }
                         }
                         ipcServer->broadcast(ipc::makeEventAudioDiag(audio->diagnosticStatus()));
@@ -1195,14 +1234,28 @@ void DaemonRuntime::runLoop() {
             }
         }
 
+        // Retry AudioFrameServer independently of AudioOut port state (AUD-4).
+        const auto audSrvElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastAudioServerRetry).count();
+        if (audSrvElapsedMs < 0) {
+            lastAudioServerRetry = now;
+        } else if (!isEmbedded_ && manageAudio_ && audio->isRunning() && !audioServer->isRunning() && audSrvElapsedMs >= 2000) {
+            lastAudioServerRetry = now;
+            if (!audioServer->start(kDefaultAudioBridgePort)) {
+                PSC_LOG_WARN("DAEMON", "AudioFrameServer periodic retry failed on port " +
+                                       std::to_string(kDefaultAudioBridgePort));
+            }
+        }
+
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
 
     PSC_LOG_INFO("DAEMON", "DaemonRuntime stopping...");
     teardownAll();
   } catch (const std::exception& ex) {
+    running_.store(false, std::memory_order_release);
     PSC_LOG_ERROR("DAEMON", std::string("Unhandled exception in runLoop: ") + ex.what());
   } catch (...) {
+    running_.store(false, std::memory_order_release);
     PSC_LOG_ERROR("DAEMON", "Unknown exception in runLoop");
   }
 }

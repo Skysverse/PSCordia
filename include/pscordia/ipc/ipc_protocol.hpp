@@ -11,6 +11,21 @@ namespace pscordia {
 
 constexpr const char* kIpcLoopbackHost = "127.0.0.1";
 constexpr uint16_t kDefaultIpcPort = 41907;
+constexpr const char* kDaemonBuildVersion = "1.6.2";
+
+enum class DaemonVersionRelation : uint8_t {
+    Unknown = 0,
+    Legacy = 1,
+    Older = 2,
+    Same = 3,
+    Newer = 4
+};
+
+enum class DaemonVersionFieldState : uint8_t {
+    Missing = 0,
+    ValidString = 1,
+    InvalidType = 2
+};
 
 struct DaemonStateSnapshot {
     bool configLoaded = false;
@@ -19,6 +34,10 @@ struct DaemonStateSnapshot {
     VoiceStatus voiceStatus = VoiceStatus::Disconnected;
     bool daveEnabled = false;
     bool daveActive = false;
+    bool isEmbedded = false;
+    std::string daemonVersion;
+    std::string daemonInstanceId;
+    DaemonVersionFieldState daemonVersionFieldState = DaemonVersionFieldState::Missing;
     bool micMuted = false;
     float micRms = 0.0f;
     float rxRms = 0.0f;
@@ -81,7 +100,12 @@ nlohmann::json makeEventActiveStreams(const std::vector<ActiveStream>& streams);
 nlohmann::json makeEventAudioDiag(const std::string& status);
 nlohmann::json makeEventError(const std::string& message);
 
+DaemonVersionRelation compareDaemonVersion(const std::string& remoteVer,
+                                             const std::string& localVer = kDaemonBuildVersion);
+DaemonVersionRelation compareDaemonVersion(const DaemonStateSnapshot& snap,
+                                             const std::string& localVer = kDaemonBuildVersion);
 DaemonStateSnapshot parseStateSnapshot(const nlohmann::json& j);
+bool parseStateSnapshotSafe(const nlohmann::json& j, DaemonStateSnapshot& out);
 
 }  // namespace ipc
 

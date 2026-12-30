@@ -289,7 +289,7 @@ bool RestClient::getGuildChannels(const std::string& guildId,
             c.name = item.value("name", "canal");
             c.type = static_cast<ChannelType>(item.value("type", -1));
             c.position = item.value("position", 0);
-            if (!c.id.empty() && (c.isTextLike() || c.isVoiceLike())) {
+            if (isVisibleGuildChannel(c)) {
                 outChannels.push_back(std::move(c));
             }
         }

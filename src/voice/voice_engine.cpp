@@ -1636,6 +1636,15 @@ void VoiceEngine::mediaLoop() {
     float noiseFloor = 0.0f;
     bool noiseFloorInit = false;
     int64_t nextMixMs = nowSystemMs() + 20;
+    int64_t lastTxDiagMs = nowSystemMs();
+    int64_t lastTxDiagPollMs = lastTxDiagMs;
+    uint64_t txDiagRingPops = 0;
+    uint64_t txDiagVadFrames = 0;
+    uint64_t txDiagOpusEnc = 0;
+    uint64_t txDiagVoiceSent = 0;
+    uint64_t txDiagSilenceSent = 0;
+    bool lastCapStale = false;
+    bool lastCapBlocked = false;
 
     while (running_.load(std::memory_order_relaxed)) {
         receiveAndDecodeUdp();
@@ -1656,6 +1665,7 @@ void VoiceEngine::mediaLoop() {
         }
 
         for (int m = 0; m < 2 && audio_.readMicFrame48kMono(micPcm); ++m) {
+            ++txDiagRingPops;
             const bool muted = audio_.isMuted();
             float frameRms = 0.0f;
             if (!muted) {
@@ -1685,6 +1695,9 @@ void VoiceEngine::mediaLoop() {
             }
 
             const bool activeVoice = !muted && (vadHangoverFrames > 0);
+            if (activeVoice) {
+                ++txDiagVadFrames;
+            }
             selfSpeaking_.store(activeVoice, std::memory_order_relaxed);
             if (activeVoice != wasSpeaking) {
                 wasSpeaking = activeVoice;
@@ -1707,10 +1720,15 @@ void VoiceEngine::mediaLoop() {
                     opusOut,
                     sizeof(opusOut));
                 if (encBytes > 0) {
-                    encryptAndSendAudio(opusOut, static_cast<size_t>(encBytes));
+                    ++txDiagOpusEnc;
+                    if (encryptAndSendAudio(opusOut, static_cast<size_t>(encBytes))) {
+                        ++txDiagVoiceSent;
+                    }
                 }
             } else if (silenceFramesRemaining > 0) {
-                encryptAndSendAudio(kOpusSilence, sizeof(kOpusSilence));
+                if (encryptAndSendAudio(kOpusSilence, sizeof(kOpusSilence))) {
+                    ++txDiagSilenceSent;
+                }
                 --silenceFramesRemaining;
                 if (silenceFramesRemaining == 0) {
                     sendSpeaking(false);
@@ -1719,6 +1737,58 @@ void VoiceEngine::mediaLoop() {
             // Always advance RTP timestamp by 960 samples (20 ms) even during silence so
             // Discord/WebRTC NetEQ jitter buffers on remote peers never stall after pauses.
             rtpTimestamp_ += Ps4Audio::kOpusFrameSamples;
+        }
+
+        // Throttled TX / libSceAudioIn diagnostic telemetry (FW 13.50 / 14.02 triage; no PII or audio).
+        // Poll every 250ms so transient errors are latched and emitted rate-limited (1s transition / 5s summary).
+        if (nowMs < lastTxDiagMs || nowMs < lastTxDiagPollMs || (nowMs - lastTxDiagPollMs) >= 250) {
+            lastTxDiagPollMs = nowMs;
+            const Ps4Audio::CaptureDiag peek = audio_.captureDiag();
+            const bool transition = (peek.stale != lastCapStale) ||
+                                    (peek.blockedInCall != lastCapBlocked) ||
+                                    (peek.winErrCount > 0u);
+            const bool timeReset = (nowMs < lastTxDiagMs);
+            const bool periodicDue = timeReset || ((nowMs - lastTxDiagMs) >= 5000);
+            const bool transitionDue = transition && (timeReset || (nowMs - lastTxDiagMs) >= 1000);
+            if (periodicDue || transitionDue) {
+                const Ps4Audio::CaptureDiag cd = audio_.consumeCaptureDiagWindow();
+                lastTxDiagMs = nowMs;
+                lastCapStale = cd.stale;
+                lastCapBlocked = cd.blockedInCall;
+                char tbuf[360];
+                std::snprintf(
+                    tbuf,
+                    sizeof(tbuf),
+                    "TXDIAG micOpen=%d thr=%d stale=%d blk=%d rc=0x%08X fail=%u ok=%llu/%llu drop=%llu sr=%u preRms=%.4f rms=%.4f mute=%d pop=%llu vad=%llu enc=%llu txV=%llu txS=%llu winErr=%llu winRc=0x%08X winMaxFail=%u winMaxUs=%llu",
+                    cd.micOpen ? 1 : 0,
+                    cd.captureThreadRunning ? 1 : 0,
+                    cd.stale ? 1 : 0,
+                    cd.blockedInCall ? 1 : 0,
+                    static_cast<unsigned>(cd.lastRc),
+                    cd.failStreak,
+                    static_cast<unsigned long long>(cd.successes),
+                    static_cast<unsigned long long>(cd.calls),
+                    static_cast<unsigned long long>(cd.droppedFrames),
+                    cd.sampleRate,
+                    cd.preGainRms,
+                    cd.postGainRms,
+                    audio_.isMuted() ? 1 : 0,
+                    static_cast<unsigned long long>(txDiagRingPops),
+                    static_cast<unsigned long long>(txDiagVadFrames),
+                    static_cast<unsigned long long>(txDiagOpusEnc),
+                    static_cast<unsigned long long>(txDiagVoiceSent),
+                    static_cast<unsigned long long>(txDiagSilenceSent),
+                    static_cast<unsigned long long>(cd.winErrCount),
+                    static_cast<unsigned>(cd.winLastErrRc),
+                    cd.winMaxFailStreak,
+                    static_cast<unsigned long long>(cd.winMaxCallUs));
+                PSC_LOG_INFO("VOICE", tbuf);
+                txDiagRingPops = 0;
+                txDiagVadFrames = 0;
+                txDiagOpusEnc = 0;
+                txDiagVoiceSent = 0;
+                txDiagSilenceSent = 0;
+            }
         }
 
         const int64_t remainingMs = nextMixMs - nowSystemMs();

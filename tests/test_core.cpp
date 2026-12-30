@@ -1,5 +1,6 @@
 #include "pscordia/core/config.hpp"
 #include "pscordia/core/spsc_ring_buffer.hpp"
+#include "pscordia/daemon/daemon_runtime.hpp"
 #include "pscordia/discord/curl_tls.hpp"
 #include "pscordia/discord/tls_websocket.hpp"
 #include "pscordia/ipc/audio_frame_bridge.hpp"
@@ -21,6 +22,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <curl/curl.h>
@@ -29,6 +31,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -37,6 +40,7 @@
 #include <pthread.h>
 #include <sodium.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -916,7 +920,7 @@ int main() {
         inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
         assert(connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
 
-        // (a) Repeated PSAI counter must NOT renew lease past 75ms.
+        // (a) Repeated PSAI counter must NOT renew lease past 80ms.
         const uint32_t psai1[2] { kAudioAckIdleMagic, 1u };
         assert(send(cfd, psai1, sizeof(psai1), 0) == static_cast<ssize_t>(sizeof(psai1)));
         for (int i = 0; i < 40 && !srv.hasClient(); ++i) {
@@ -926,7 +930,7 @@ int main() {
         gFakeClockUs.fetch_add(50000ULL, std::memory_order_acq_rel);
         assert(send(cfd, psai1, sizeof(psai1), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(psai1)));
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        gFakeClockUs.fetch_add(30000ULL, std::memory_order_acq_rel); // total 80ms > 75ms
+        gFakeClockUs.fetch_add(35000ULL, std::memory_order_acq_rel); // total 85ms > 80ms
         for (int i = 0; i < 40 && srv.hasClient(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -952,11 +956,11 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         assert(srv.hasClient());
 
-        // (c) Repeated PSAK=0 with queued PCM expires at +75ms from wrapZero (2135000us).
+        // (c) Repeated PSAK=0 with queued PCM expires at +80ms from wrapZero (2140000us).
         std::vector<int16_t> pcm(256u * 2u, 2222);
         srv.publishStereoGrain(pcm.data(), 256u);
         assert(send(cfd2, wrapZero, sizeof(wrapZero), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(wrapZero)));
-        gFakeClockUs.store(2136000ULL, std::memory_order_release);
+        gFakeClockUs.store(2142000ULL, std::memory_order_release);
         for (int i = 0; i < 40 && srv.hasClient(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -1813,26 +1817,36 @@ int main() {
         assert(srv.hasClient());
         assert(srv.activeGeneration() == gen1);
 
-        // Valid handshake on c2 promotes c2 to owner (gen2) and closes c1.
+        // REL-3: stray PSAI candidate must NOT evict healthy active owner c1 (gen1).
         assert(send(c2, psai1, sizeof(psai1), 0) == sizeof(psai1));
-        for (int i = 0; i < 40 && srv.activeGeneration() == gen1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        assert(srv.activeGeneration() == 2u);
-        close(c1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        assert(srv.hasClient());
+        assert(srv.activeGeneration() == gen1);
+        close(c2);
 
-        // AUD-5: 2 non-zero PSAU (512 frames), 1 partial PSAF(256), then 5 increasing PSAI -> expires at 75ms.
+        // Once c1 disconnects, a new candidate c3 promotes cleanly to gen2.
+        close(c1);
+        for (int i = 0; i < 40 && srv.hasClient(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(!srv.hasClient());
+        const int c3 = dial();
+        assert(send(c3, psai1, sizeof(psai1), 0) == sizeof(psai1));
+        for (int i = 0; i < 40 && srv.activeGeneration() != 2u; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(srv.activeGeneration() == 2u);
+
+        // AUD-5: 2 non-zero PSAU (512 frames), 1 partial PSAF(256), then 5 increasing PSAI -> expires at 80ms.
         std::vector<int16_t> nz(256u * 2u, 500);
         assert(srv.publishStereoGrain(nz.data(), 256u));
         assert(srv.publishStereoGrain(nz.data(), 256u));
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         const uint32_t partialAck[2] { kAudioAckFramesMagic, 256u };
-        assert(send(c2, partialAck, sizeof(partialAck), 0) == sizeof(partialAck));
-        for (uint32_t seq = 2; seq <= 6; ++seq) {
+        assert(send(c3, partialAck, sizeof(partialAck), 0) == sizeof(partialAck));
+        for (uint32_t seq = 2; seq <= 7; ++seq) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             const uint32_t idle[2] { kAudioAckIdleMagic, seq };
-            (void)send(c2, idle, sizeof(idle), MSG_NOSIGNAL);
+            (void)send(c3, idle, sizeof(idle), MSG_NOSIGNAL);
         }
         assert(!srv.hasClient());
-        close(c2);
+        close(c3);
         const auto ring = srv.snapshotDiagRing();
         assert(!ring.empty());
         srv.stop();
@@ -2143,6 +2157,1069 @@ int main() {
         assert(sawPsafOnConn1.load());
         assert(sawPsakOnConn2.load());
         assert(conn2StayedOpen.load());
+    }
+
+    // 26. SemVer compareDaemonVersion (UPD-1), safe JSON parse (IPC-1) & isVisibleGuildChannel (CH-1).
+    {
+        using ipc::compareDaemonVersion;
+        assert(compareDaemonVersion("") == DaemonVersionRelation::Legacy);
+        assert(compareDaemonVersion("1.6.1", "1.6.2") == DaemonVersionRelation::Older);
+        assert(compareDaemonVersion("1.6.2", "1.6.2") == DaemonVersionRelation::Same);
+        assert(compareDaemonVersion("1.7.0", "1.6.2") == DaemonVersionRelation::Newer);
+        assert(compareDaemonVersion("1.6", "1.6.2") == DaemonVersionRelation::Unknown);
+        assert(compareDaemonVersion("1.6.2-beta", "1.6.2") == DaemonVersionRelation::Unknown);
+        assert(compareDaemonVersion("abc", "1.6.2") == DaemonVersionRelation::Unknown);
+
+        DaemonStateSnapshot s;
+        s.daveEnabled = true;
+        s.isEmbedded = true;
+        s.daemonVersion = kDaemonBuildVersion;
+        const auto j = ipc::makeEventStateSnapshot(s);
+        DaemonStateSnapshot parsed;
+        assert(ipc::parseStateSnapshotSafe(j, parsed));
+        assert(parsed.daemonVersion == kDaemonBuildVersion);
+        assert(parsed.daveEnabled == true);
+        assert(parsed.isEmbedded == true);
+
+        nlohmann::json legacy = j;
+        legacy.erase("daemon_version");
+        DaemonStateSnapshot parsedLegacy;
+        assert(ipc::parseStateSnapshotSafe(legacy, parsedLegacy));
+        assert(parsedLegacy.daemonVersion.empty());
+
+        // Malformed types (null / integer) must NEVER throw nlohmann::json::type_error.302 (IPC-1).
+        nlohmann::json badNull = j;
+        badNull["daemon_version"] = nullptr;
+        DaemonStateSnapshot parsedNull;
+        assert(ipc::parseStateSnapshotSafe(badNull, parsedNull));
+        assert(parsedNull.daemonVersion.empty());
+
+        nlohmann::json badInt = j;
+        badInt["daemon_version"] = 123;
+        DaemonStateSnapshot parsedInt;
+        assert(ipc::parseStateSnapshotSafe(badInt, parsedInt));
+        assert(parsedInt.daemonVersion.empty());
+
+        // CH-1 unified channel visibility predicate.
+        Channel vis{"1", "g", "general", ChannelType::GuildText, 0};
+        Channel hid{"2", "g", "__hidden__", ChannelType::GuildText, 1};
+        Channel vc{"3", "g", "Voice", ChannelType::GuildVoice, 2};
+        assert(isVisibleGuildChannel(vis));
+        assert(!isVisibleGuildChannel(hid));
+        assert(isVisibleGuildChannel(vc));
+    }
+
+    // 27. FTP-1 transactional install/rollback fault injection & UPD-2 receipt truthfulness.
+    {
+        const std::string tmpDir = "/tmp/psc_ftp_test_" + std::to_string(static_cast<long long>(getpid()));
+        mkdir(tmpDir.c_str(), 0777);
+        const std::string locBin = tmpDir + "/eboot.bin";
+        const std::string locSfo = tmpDir + "/param.sfo";
+        const std::string locPrx = tmpDir + "/audio.prx";
+        const std::string markerPath = tmpDir + "/daemon_installed.txt";
+        auto writeFile = [](const std::string& p, const std::string& data) {
+            std::ofstream f(p, std::ios::binary | std::ios::trunc);
+            assert(f.is_open());
+            f.write(data.data(), static_cast<std::streamsize>(data.size()));
+        };
+        const std::string newBinData(2048, 'N');
+        const std::string newSfoData(128, 'S');
+        const std::string newPrxData(512, 'P');
+        writeFile(locBin, newBinData);
+        writeFile(locSfo, newSfoData);
+        writeFile(locPrx, newPrxData);
+
+        struct MockFtpCfg {
+            bool sizeDeniedOnBin = false;
+            bool size451OnBin = false;
+            bool sizeFailedToOpenOnBin = false;
+            bool dropAfterBakRnto = false;
+            bool dropBeforeBakRnto = false;
+            bool rejectSfoPromote = false;
+            bool rejectDeleOnNewTarget = false;
+            bool targetBinInitiallyAbsent = false;
+            bool sameSizeOriginalBin = false;
+            bool loseBinBakOnPromote = false;
+            bool failRetrIniBak = false;
+            std::string initialIniBak;
+            std::string concurrentCreateIniOnTmpStor;
+            std::string instanceId;
+        };
+
+        auto runTxCase = [&](const MockFtpCfg& cfg,
+                             bool withPrx,
+                             bool preCancel,
+                             bool& outOk,
+                             std::string& outMsg,
+                             std::map<std::string, std::string>& outFs,
+                             bool& outSawDeleOnBin) {
+            std::mutex fsMu;
+            std::map<std::string, std::string> fs;
+            if (!cfg.targetBinInitiallyAbsent) {
+                fs["/sys/eboot.bin"] = cfg.sameSizeOriginalBin
+                    ? std::string(newBinData.size(), 'O')
+                    : std::string(1024, 'O');
+            }
+            fs["/sys/sce_sys/param.sfo"] = std::string(96, 'Q');
+            if (!cfg.initialIniBak.empty()) {
+                fs["/data/GoldHEN/plugins.ini.psc_bak"] = cfg.initialIniBak;
+            }
+            outSawDeleOnBin = false;
+
+            const int ls = socket(AF_INET, SOCK_STREAM, 0);
+            assert(ls >= 0);
+            int one = 1;
+            setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            sockaddr_in la {};
+            la.sin_family = AF_INET;
+            la.sin_port = 0;
+            inet_pton(AF_INET, "127.0.0.1", &la.sin_addr);
+            assert(bind(ls, reinterpret_cast<sockaddr*>(&la), sizeof(la)) == 0);
+            socklen_t ll = sizeof(la);
+            assert(getsockname(ls, reinterpret_cast<sockaddr*>(&la), &ll) == 0);
+            assert(listen(ls, 4) == 0);
+            const uint16_t port = ntohs(la.sin_port);
+
+            std::atomic<bool> stopSrv{false};
+            std::atomic<bool> droppedOnce{false};
+            std::thread srv([&]() {
+                while (!stopSrv.load(std::memory_order_relaxed)) {
+                    pollfd pf { ls, POLLIN, 0 };
+                    if (poll(&pf, 1, 20) <= 0) continue;
+                    const int c = accept(ls, nullptr, nullptr);
+                    if (c < 0) continue;
+                    auto sendLine = [&](const std::string& l) {
+                        const std::string w = l + "\r\n";
+                        (void)send(c, w.data(), w.size(), MSG_NOSIGNAL);
+                    };
+                    auto readLine = [&](std::string& out) -> bool {
+                        out.clear();
+                        char ch = 0;
+                        while (true) {
+                            pollfd rpf { c, POLLIN, 0 };
+                            if (poll(&rpf, 1, 100) <= 0) {
+                                if (stopSrv.load(std::memory_order_relaxed)) return false;
+                                continue;
+                            }
+                            const ssize_t n = recv(c, &ch, 1, 0);
+                            if (n <= 0) return false;
+                            if (ch == '\n') break;
+                            if (ch != '\r') out.push_back(ch);
+                        }
+                        return true;
+                    };
+                    sendLine("220 mock-ftp");
+                    int dataLs = -1;
+                    std::string rnfrPath;
+                    std::string line;
+                    while (readLine(line)) {
+                        if (line.rfind("USER ", 0) == 0) {
+                            sendLine("230 ok");
+                        } else if (line == "TYPE I") {
+                            sendLine("200 ok");
+                        } else if (line == "MTRW" || line.rfind("MKD ", 0) == 0 || line.rfind("SITE ", 0) == 0) {
+                            sendLine("250 ok");
+                        } else if (line == "QUIT") {
+                            sendLine("221 bye");
+                            break;
+                        } else if (line == "PASV") {
+                            if (dataLs >= 0) close(dataLs);
+                            dataLs = socket(AF_INET, SOCK_STREAM, 0);
+                            sockaddr_in da {};
+                            da.sin_family = AF_INET;
+                            da.sin_port = 0;
+                            inet_pton(AF_INET, "127.0.0.1", &da.sin_addr);
+                            assert(bind(dataLs, reinterpret_cast<sockaddr*>(&da), sizeof(da)) == 0);
+                            socklen_t dl = sizeof(da);
+                            assert(getsockname(dataLs, reinterpret_cast<sockaddr*>(&da), &dl) == 0);
+                            assert(listen(dataLs, 1) == 0);
+                            const uint16_t dp = ntohs(da.sin_port);
+                            sendLine("227 Entering Passive Mode (127,0,0,1," +
+                                     std::to_string(dp >> 8) + "," + std::to_string(dp & 0xFF) + ")");
+                        } else if (line.rfind("STOR ", 0) == 0) {
+                            const std::string p = line.substr(5);
+                            const int dc = accept(dataLs, nullptr, nullptr);
+                            sendLine("150 open");
+                            std::string body;
+                            char buf[1024];
+                            ssize_t n = 0;
+                            while ((n = recv(dc, buf, sizeof(buf), 0)) > 0) body.append(buf, static_cast<size_t>(n));
+                            close(dc);
+                            close(dataLs);
+                            dataLs = -1;
+                            {
+                                std::lock_guard<std::mutex> lk(fsMu);
+                                fs[p] = body;
+                                if (!cfg.concurrentCreateIniOnTmpStor.empty() &&
+                                    p.rfind("/data/GoldHEN/plugins.ini.psc_tmp_", 0) == 0) {
+                                    fs["/data/GoldHEN/plugins.ini"] = cfg.concurrentCreateIniOnTmpStor;
+                                }
+                            }
+                            sendLine("226 done");
+                        } else if (line.rfind("RETR ", 0) == 0) {
+                            const std::string p = line.substr(5);
+                            if (p == "/data/GoldHEN/plugins.ini.psc_bak" && cfg.failRetrIniBak) {
+                                if (dataLs >= 0) { close(dataLs); dataLs = -1; }
+                                sendLine("451 Read error");
+                                continue;
+                            }
+                            std::string body;
+                            bool exists = false;
+                            {
+                                std::lock_guard<std::mutex> lk(fsMu);
+                                auto it = fs.find(p);
+                                if (it != fs.end()) {
+                                    exists = true;
+                                    body = it->second;
+                                }
+                            }
+                            if (!exists) {
+                                if (dataLs >= 0) { close(dataLs); dataLs = -1; }
+                                sendLine("550 File not found");
+                            } else {
+                                const int dc = accept(dataLs, nullptr, nullptr);
+                                sendLine("150 open");
+                                if (!body.empty()) (void)send(dc, body.data(), body.size(), MSG_NOSIGNAL);
+                                close(dc);
+                                close(dataLs);
+                                dataLs = -1;
+                                sendLine("226 done");
+                            }
+                        } else if (line.rfind("SIZE ", 0) == 0) {
+                            const std::string p = line.substr(5);
+                            if (p == "/sys/eboot.bin" && cfg.sizeDeniedOnBin) {
+                                sendLine("550 Permission denied");
+                            } else if (p == "/sys/eboot.bin" && cfg.size451OnBin) {
+                                sendLine("451 Local error");
+                            } else if (p == "/sys/eboot.bin" && cfg.sizeFailedToOpenOnBin) {
+                                sendLine("550 Failed to open");
+                            } else {
+                                std::lock_guard<std::mutex> lk(fsMu);
+                                auto it = fs.find(p);
+                                if (it != fs.end()) sendLine("213 " + std::to_string(it->second.size()));
+                                else sendLine("550 File not found");
+                            }
+                        } else if (line.rfind("RNFR ", 0) == 0) {
+                            rnfrPath = line.substr(5);
+                            std::lock_guard<std::mutex> lk(fsMu);
+                            if (fs.find(rnfrPath) != fs.end()) sendLine("350 ready");
+                            else sendLine("550 File not found");
+                        } else if (line.rfind("RNTO ", 0) == 0) {
+                            const std::string dst = line.substr(5);
+                            if (dst == "/sys/eboot.bin.psc_bak" && cfg.dropBeforeBakRnto && !droppedOnce.exchange(true)) {
+                                break;  // Drop BEFORE moving target to backup.
+                            }
+                            if (dst == "/sys/sce_sys/param.sfo" && cfg.rejectSfoPromote &&
+                                rnfrPath.find(".psc_tmp_") != std::string::npos) {
+                                sendLine("550 Rename rejected");
+                                continue;
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(fsMu);
+                                fs[dst] = fs[rnfrPath];
+                                fs.erase(rnfrPath);
+                                if (dst == "/sys/eboot.bin" && cfg.loseBinBakOnPromote) {
+                                    fs.erase("/sys/eboot.bin.psc_bak");
+                                }
+                            }
+                            if (dst == "/sys/eboot.bin.psc_bak" && cfg.dropAfterBakRnto && !droppedOnce.exchange(true)) {
+                                break;  // Drop AFTER moving target to backup.
+                            }
+                            sendLine("250 renamed");
+                        } else if (line.rfind("DELE ", 0) == 0) {
+                            const std::string p = line.substr(5);
+                            if (p == "/sys/eboot.bin") {
+                                outSawDeleOnBin = true;
+                                if (cfg.rejectDeleOnNewTarget) {
+                                    sendLine("550 Delete rejected");
+                                    continue;
+                                }
+                            }
+                            std::lock_guard<std::mutex> lk(fsMu);
+                            if (fs.erase(p) > 0) sendLine("250 deleted");
+                            else sendLine("550 File not found");
+                        } else {
+                            sendLine("502 unsupported");
+                        }
+                    }
+                    if (dataLs >= 0) close(dataLs);
+                    close(c);
+                }
+                close(ls);
+            });
+
+            DaemonInstallSpec spec;
+            spec.ftpPort = port;
+            spec.localDaemonBin = locBin;
+            spec.localDaemonSfo = locSfo;
+            if (withPrx) spec.localPluginBin = locPrx;
+            spec.remoteDaemonDir = "/sys";
+            spec.remoteDaemonBin = "/sys/eboot.bin";
+            spec.remoteDaemonSfo = "/sys/sce_sys/param.sfo";
+            spec.remotePluginDir = "/data/GoldHEN/plugins";
+            spec.remotePluginBin = "/data/GoldHEN/plugins/pscordia_audio.prx";
+            spec.remotePluginsIni = "/data/GoldHEN/plugins.ini";
+            spec.markerPath = markerPath;
+            spec.versionTag = "1.6.2";
+            spec.instanceId = cfg.instanceId;
+            spec.sendMtrw = false;
+            spec.sendChmod = false;
+            spec.totalTimeoutSec = 5;
+            spec.rollbackTimeoutSec = 5;
+
+            std::atomic<bool> cancelFlag{preCancel};
+            outOk = installDaemonViaFtpCustom(spec, outMsg, false, &cancelFlag);
+            stopSrv.store(true, std::memory_order_release);
+            srv.join();
+            std::lock_guard<std::mutex> lk(fsMu);
+            outFs = fs;
+        };
+
+        // 27a: SIZE 550 Permission denied aborts BEFORE mutating & never deletes original.
+        {
+            MockFtpCfg cfg; cfg.sizeDeniedOnBin = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, false, false, ok, msg, fs, sawDele);
+            assert(!ok && !sawDele && fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+        }
+        // 27b: SIZE 451 Local error preserves originals.
+        {
+            MockFtpCfg cfg; cfg.size451OnBin = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, false, false, ok, msg, fs, sawDele);
+            assert(!ok && !sawDele && fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+        }
+        // 27c: Disconnect BEFORE RNTO fails closed while preserving original;
+        // disconnect AFTER RNTO reconnects, restores backup, and verifies rollback.
+        {
+            MockFtpCfg cfg; cfg.dropBeforeBakRnto = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, false, false, ok, msg, fs, sawDele);
+            assert(!ok && !sawDele);
+            assert(fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+        }
+        {
+            MockFtpCfg cfg; cfg.dropAfterBakRnto = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, false, false, ok, msg, fs, sawDele);
+            assert(!ok && msg.find("rollback verified") != std::string::npos);
+            assert(fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+        }
+        // 27d: Newly created target with DELE rejected -> MUST NOT claim rollback verified.
+        {
+            MockFtpCfg cfg; cfg.targetBinInitiallyAbsent = true; cfg.rejectSfoPromote = true; cfg.rejectDeleOnNewTarget = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, false, false, ok, msg, fs, sawDele);
+            assert(!ok && sawDele && msg.find("rollback verified") == std::string::npos);
+        }
+        // 27e: Failure promoting SFO after eboot.bin promoted -> eboot.bin restored & verified.
+        {
+            MockFtpCfg cfg; cfg.rejectSfoPromote = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, false, false, ok, msg, fs, sawDele);
+            assert(!ok && msg.find("rollback verified") != std::string::npos);
+            assert(fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+            assert(fs["/sys/sce_sys/param.sfo"] == std::string(96, 'Q'));
+        }
+        // 27f: Pre-promote cancel aborts without mutating targets.
+        {
+            MockFtpCfg cfg;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, false, true, ok, msg, fs, sawDele);
+            assert(!ok && fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+        }
+        // 27g: Happy path WITHOUT PRX and WITH PRX -> truthful message & VERSION/INSTANCE receipt.
+        {
+            MockFtpCfg cfg;
+            cfg.instanceId = "inst-27g-1";
+            bool ok = false, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, false, false, ok, msg, fs, sawDele);
+            assert(ok && msg.find("Plugin") == std::string::npos);
+            const DaemonInstallReceipt rec = readInstalledDaemonReceipt(markerPath.c_str());
+            assert(rec.version == "1.6.2");
+            assert(rec.instanceId == "inst-27g-1");
+            assert(fs["/sys/eboot.bin"] == newBinData);
+        }
+        {
+            MockFtpCfg cfg;
+            bool ok = false, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            assert(ok && msg.find("Plugin") != std::string::npos);
+            assert(readInstalledDaemonReceiptVersion(markerPath.c_str()) == "1.6.2");
+            assert(fs["/data/GoldHEN/plugins/pscordia_audio.prx"] == newPrxData);
+        }
+        // 27h: Only plugins.ini.psc_bak exists (with foreign plugins + comments + CUSA28863) -> preserved & merged!
+        {
+            const std::string bakIni =
+                "# user header\n"
+                "[default]\n"
+                "/data/GoldHEN/plugins/other.prx\n"
+                "\n"
+                "[CUSA28863]\n"
+                "/data/GoldHEN/plugins/elden_mod.prx\n";
+            MockFtpCfg cfg; cfg.initialIniBak = bakIni;
+            bool ok = false, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            assert(ok);
+            const std::string& finalIni = fs["/data/GoldHEN/plugins.ini"];
+            assert(finalIni.find("# user header") != std::string::npos);
+            assert(finalIni.find("/data/GoldHEN/plugins/other.prx") != std::string::npos);
+            assert(finalIni.find("[CUSA28863]") != std::string::npos);
+            assert(finalIni.find("/data/GoldHEN/plugins/elden_mod.prx") != std::string::npos);
+            const size_t first = finalIni.find("/data/GoldHEN/plugins/pscordia_audio.prx");
+            assert(first != std::string::npos);
+            assert(finalIni.find("/data/GoldHEN/plugins/pscordia_audio.prx", first + 1u) == std::string::npos);
+            assert(fs.find("/data/GoldHEN/plugins.ini.psc_bak") == fs.end());
+        }
+        // 27i: Only plugins.ini.psc_bak exists and ALREADY contains pscordia_audio.prx -> restored without duplication!
+        {
+            const std::string bakIni =
+                "[default]\n"
+                "/data/GoldHEN/plugins/other.prx\n"
+                "/data/GoldHEN/plugins/pscordia_audio.prx\n";
+            MockFtpCfg cfg; cfg.initialIniBak = bakIni;
+            bool ok = false, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            assert(ok);
+            const std::string& finalIni = fs["/data/GoldHEN/plugins.ini"];
+            assert(finalIni.find("/data/GoldHEN/plugins/other.prx") != std::string::npos);
+            const size_t first = finalIni.find("/data/GoldHEN/plugins/pscordia_audio.prx");
+            assert(first != std::string::npos);
+            assert(finalIni.find("/data/GoldHEN/plugins/pscordia_audio.prx", first + 1u) == std::string::npos);
+            assert(fs.find("/data/GoldHEN/plugins.ini.psc_bak") == fs.end());
+        }
+        // 27j: Neither plugins.ini nor plugins.ini.psc_bak exists -> clean [default] created!
+        {
+            MockFtpCfg cfg;
+            bool ok = false, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            assert(ok);
+            const std::string& finalIni = fs["/data/GoldHEN/plugins.ini"];
+            assert(finalIni.find("[default]") != std::string::npos);
+            assert(finalIni.find("/data/GoldHEN/plugins/pscordia_audio.prx") != std::string::npos);
+        }
+        // 27k: Only plugins.ini.psc_bak exists and reading it fails -> aborts cleanly leaving backup byte-for-byte!
+        {
+            const std::string bakIni = "[default]\n/data/GoldHEN/plugins/other.prx\n";
+            MockFtpCfg cfg; cfg.initialIniBak = bakIni; cfg.failRetrIniBak = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            assert(!ok);
+            assert(fs["/data/GoldHEN/plugins.ini.psc_bak"] == bakIni);
+            assert(fs.find("/data/GoldHEN/plugins.ini") == fs.end());
+        }
+        // 27l: Same-size original & new eboot.bin; backup lost after promote + SFO fail -> MUST NOT claim rollback verified!
+        {
+            MockFtpCfg cfg; cfg.sameSizeOriginalBin = true; cfg.loseBinBakOnPromote = true; cfg.rejectSfoPromote = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, false, false, ok, msg, fs, sawDele);
+            assert(!ok && msg.find("rollback verified") == std::string::npos);
+        }
+        // 27m: Generic "550 Failed to open" is Indeterminate (NOT MissingConfirmed), aborts before mutating!
+        {
+            MockFtpCfg cfg; cfg.sizeFailedToOpenOnBin = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, false, false, ok, msg, fs, sawDele);
+            assert(!ok && !sawDele && fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+        }
+        // 27n: Concurrent creation of plugins.ini after initial missing probe -> aborts without overwriting!
+        {
+            const std::string foreignIni = "[default]\n/data/GoldHEN/plugins/concurrent_other.prx\n";
+            MockFtpCfg cfg; cfg.concurrentCreateIniOnTmpStor = foreignIni;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            assert(!ok);
+            assert(fs["/data/GoldHEN/plugins.ini"] == foreignIni);
+            assert(fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+        }
+        unlink(locBin.c_str()); unlink(locSfo.c_str()); unlink(locPrx.c_str());
+        unlink(markerPath.c_str()); rmdir(tmpDir.c_str());
+    }
+
+    // 28. AUD-3/AUD-4 dynamic stOut routing, silence probe on reopen, non-blocking recovery & TX diag.
+    {
+        struct MockAudState {
+            std::atomic<uint16_t> stOut{1};
+            std::atomic<bool> failAllOpen{false};
+            std::atomic<bool> failOutput{false};
+            std::atomic<int> inCalls{0};
+            std::atomic<int> nextH{10};
+        };
+        static MockAudState mas;
+        mas.stOut.store(1); mas.failAllOpen.store(false); mas.failOutput.store(false);
+        mas.inCalls.store(0); mas.nextH.store(10);
+
+        Ps4Audio::HostAudioMockOps ops {};
+        ops.outInit = []() -> int32_t { return 0; };
+        ops.outOpen = [](int32_t, int32_t portType, int32_t, uint32_t, uint32_t, uint32_t) -> int32_t {
+            if (mas.failAllOpen.load()) {
+                return (portType == 1) ? static_cast<int32_t>(0x80260005u) : -1;
+            }
+            return mas.nextH.fetch_add(1);
+        };
+        ops.outSetVolume = [](int32_t, int32_t, int32_t*) -> int32_t { return 0; };
+        ops.outGetPortState = [](int32_t, void* st) -> int32_t {
+            uint16_t o = mas.stOut.load();
+            std::memcpy(st, &o, sizeof(o));
+            return 0;
+        };
+        ops.outOutput = [](int32_t, const void*) -> int32_t {
+            return mas.failOutput.load() ? -1 : 0;
+        };
+        ops.outClose = [](int32_t) -> int32_t { return 0; };
+        ops.inInit = []() -> int32_t { return 0; };
+        ops.inOpen = [](int32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) -> int32_t { return 5; };
+        ops.inInput = [](int32_t, void* ptr) -> int32_t {
+            const int idx = mas.inCalls.fetch_add(1);
+            if (idx < 3) {
+                auto* s = static_cast<int16_t*>(ptr);
+                for (int i = 0; i < Ps4Audio::kHwGrainSamples; ++i) s[i] = 10000;
+                return 0;
+            }
+            return -1;
+        };
+        ops.inClose = [](int32_t) -> int32_t { return 0; };
+
+        Ps4Audio::setHostAudioMockOps(&ops);
+        AudioConfig acfg;
+
+        // 28a: VOICE stOut 1 -> 0 -> 1 in silence updates isRelayEligible() dynamically.
+        {
+            Ps4Audio aud;
+            assert(aud.init(1, acfg, false, false));
+            assert(aud.waitForOutputReady(500));
+            assert(aud.isRelayEligible());
+            mas.stOut.store(0);
+            for (int i = 0; i < 60 && aud.isRelayEligible(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            assert(!aud.isRelayEligible());
+            mas.stOut.store(1);
+            for (int i = 0; i < 60 && !aud.isRelayEligible(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            assert(aud.isRelayEligible());
+            aud.shutdown();
+        }
+        // 28b: Reopen in silence probes handle -> Pending->Healthy without incoming PCM.
+        {
+            mas.failOutput.store(true);
+            mas.failAllOpen.store(true);
+            Ps4Audio aud;
+            assert(aud.init(1, acfg, false, false));
+            assert(!aud.isPlaybackHealthy());
+            mas.failAllOpen.store(false);
+            mas.failOutput.store(false);
+            for (int i = 0; i < 120 && !aud.isRelayEligible(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            assert(aud.isPlaybackHealthy());
+            assert(aud.isRelayEligible());
+            aud.shutdown();
+        }
+        // 28c: All ports unavailable & BGM PORT_FULL while externalSink_ active -> no 370ms stall.
+        {
+            mas.failAllOpen.store(true);
+            Ps4Audio aud;
+            assert(aud.init(1, acfg, false, true));
+            std::atomic<uint64_t> lastSinkUs{0};
+            std::atomic<uint64_t> maxGapUs{0};
+            std::atomic<int> sinkHits{0};
+            aud.setExternalPlaybackSink([&](const int16_t*, uint32_t) -> bool {
+                const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                const uint64_t prev = lastSinkUs.exchange(now);
+                if (prev > 0 && now > prev) {
+                    const uint64_t gap = now - prev;
+                    uint64_t curMax = maxGapUs.load();
+                    while (gap > curMax && !maxGapUs.compare_exchange_weak(curMax, gap)) {}
+                }
+                sinkHits.fetch_add(1);
+                return true;
+            });
+            std::vector<int16_t> nz(256u * 2u, 800);
+            for (int i = 0; i < 80; ++i) {
+                (void)aud.writeRawStereoSamples(nz.data(), nz.size());
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            aud.setExternalPlaybackSink(nullptr);
+            aud.shutdown();
+            assert(sinkHits.load() >= 20);
+            assert(maxGapUs.load() < 120000ULL);  // Nowhere near 370 ms!
+        }
+        // 28d: Capture loop 3 valid reads then persistent rc=-1 -> RMS cleared, failStreak>0, stale=true.
+        {
+            mas.failAllOpen.store(false);
+            mas.failOutput.store(false);
+            mas.inCalls.store(0);
+            Ps4Audio aud;
+            assert(aud.init(1, acfg, true, false));
+            for (int i = 0; i < 40 && aud.captureDiag().failStreak == 0; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            const auto cd = aud.captureDiag();
+            assert(cd.successes >= 3u);
+            assert(cd.failStreak > 0u);
+            assert(cd.lastRc == -1);
+            assert(cd.stale);
+            assert(aud.currentMicRms() == 0.0f);
+            aud.shutdown();
+        }
+        Ps4Audio::setHostAudioMockOps(nullptr);
+    }
+
+    // 29. REL-1 unified 64-bit PSAF, REL-2 strict expiry before ACK, REL-3 veto & PRX async notify.
+    {
+        // 29a: Wrap-around across 0xFFFFFFFF -> 0 + duplicate + over-credit rejected.
+        {
+            uint64_t played = 0xFFFFFF00ULL;
+            const uint64_t sent = 0x100000200ULL;
+            assert(AudioFrameServer::advancePsafAck(0x00000000u, sent, played));
+            assert(played == 0x100000000ULL);
+            assert(!AudioFrameServer::advancePsafAck(0x00000000u, sent, played));  // duplicate
+            assert(!AudioFrameServer::advancePsafAck(0x00000300u, sent, played));  // > outstanding
+            assert(AudioFrameServer::advancePsafAck(0x00000200u, sent, played));
+            assert(played == sent);
+        }
+        // 29b: All 3 REL-1 scenarios expire at 80ms with sentF=512, ackF=256.
+        for (int scenario = 0; scenario < 3; ++scenario) {
+            gFakeClockUs.store(1000000ULL, std::memory_order_release);
+            AudioFrameServer srv;
+            srv.setClockUs(&fakeClockNowUs);
+            assert(srv.start(0));
+            const uint16_t port = srv.boundPort();
+            const int c = socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in a {}; a.sin_family = AF_INET; a.sin_port = htons(port);
+            inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+            assert(connect(c, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+            const uint32_t hi[2] { kAudioAckIdleMagic, 1u };
+            assert(send(c, hi, sizeof(hi), 0) == sizeof(hi));
+            for (int i = 0; i < 40 && !srv.hasClient(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            assert(srv.hasClient());
+
+            // REL-3: candidate sending PSAK or PSAF must NOT evict healthy owner.
+            {
+                const int cBad = socket(AF_INET, SOCK_STREAM, 0);
+                assert(connect(cBad, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+                const uint32_t badHandshake[2] { (scenario == 0) ? kAudioAckMagic : kAudioAckFramesMagic, 0u };
+                assert(send(cBad, badHandshake, sizeof(badHandshake), 0) == sizeof(badHandshake));
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                assert(srv.hasClient() && srv.activeGeneration() == 1u);
+                close(cBad);
+            }
+
+            std::vector<int16_t> nz(256u * 2u, 600);
+            std::vector<int16_t> zr(256u * 2u, 0);
+            assert(srv.publishStereoGrain((scenario == 1) ? zr.data() : nz.data(), 256u));
+            assert(srv.publishStereoGrain(nz.data(), 256u));
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const uint32_t a1[2] { kAudioAckFramesMagic, 256u };
+            assert(send(c, a1, sizeof(a1), 0) == sizeof(a1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+            if (scenario == 2) {
+                const uint32_t over[2] { kAudioAckFramesMagic, 1006u };
+                (void)send(c, over, sizeof(over), MSG_NOSIGNAL);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            } else {
+                for (uint32_t s = 2; s <= 5; ++s) {
+                    const uint32_t idle[2] { kAudioAckIdleMagic, s };
+                    (void)send(c, idle, sizeof(idle), MSG_NOSIGNAL);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            }
+            // Advance clock past 80ms -> must expire (REL-1 & REL-2).
+            gFakeClockUs.fetch_add(85000ULL, std::memory_order_release);
+            const uint32_t late[2] { kAudioAckFramesMagic, 512u };
+            (void)send(c, late, sizeof(late), MSG_NOSIGNAL);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            assert(!srv.hasClient());
+            const auto evs = srv.snapshotDiagRing();
+            bool sawExpired = false;
+            for (const auto& ev : evs) {
+                if (ev.kind == AudioFrameServer::DiagEventKind::LeaseExpired) {
+                    sawExpired = true;
+                    assert(ev.sentFrames == 512u);
+                    assert(ev.ackedFrames == 256u);
+                }
+            }
+            assert(sawExpired);
+            close(c);
+            srv.stop();
+        }
+        // 29c: PRX delayed activation notification (105ms) must NOT expire PSAF lease!
+        {
+            static std::atomic<bool> delayActiveNotif{true};
+            delayActiveNotif.store(true);
+            PscPrxHostOps ops {};
+            ops.getpid = []() -> int32_t { return 99; };
+            ops.get_app_info = [](int32_t, PscAppInfo* info) -> int32_t {
+                std::memset(info, 0, sizeof(*info));
+                std::memcpy(info->title_id, "CUSA28863", 9);
+                return 0;
+            };
+            ops.send_notification = [](int32_t, PscNotifReq* req, size_t, int32_t) -> int32_t {
+                if (delayActiveNotif.load() && std::strstr(req->message, "activo") != nullptr) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(105));
+                }
+                return 0;
+            };
+            ops.usleep = [](uint32_t us) -> int32_t {
+                std::this_thread::sleep_for(std::chrono::microseconds(std::min<uint32_t>(us, 10000u)));
+                return 0;
+            };
+            ops.now_ms = []() -> uint64_t {
+                return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            };
+            ops.pthread_create = [](PscPthread* t, const void*, void* (*entry)(void*), void* arg, const char*) -> int32_t {
+                pthread_t pt {};
+                const int rc = pthread_create(&pt, nullptr, entry, arg);
+                if (rc == 0) *t = reinterpret_cast<void*>(pt);
+                return rc;
+            };
+            ops.pthread_join = [](PscPthread t, void** v) -> int32_t {
+                return pthread_join(reinterpret_cast<pthread_t>(t), v);
+            };
+            ops.sysmod_load_internal = [](uint32_t) -> int32_t { return 0; };
+            ops.user_service_init = [](void*) -> int32_t { return 0; };
+            ops.user_service_get_login_list = [](int32_t* ids) -> int32_t { ids[0] = 0x10000001; return 0; };
+            ops.audio_out_init = []() -> int32_t { return 0; };
+            ops.audio_out_open = [](int32_t, int32_t, int32_t, uint32_t, uint32_t, uint32_t) -> int32_t { return 7; };
+            ops.audio_out_set_volume = [](int32_t, int32_t, int32_t*) -> int32_t { return 0; };
+            ops.audio_out_get_port_state = [](int32_t, void* st) -> int32_t {
+                uint16_t routed = 1u; std::memcpy(st, &routed, sizeof(routed)); return 0;
+            };
+            ops.audio_out_output = [](int32_t, const void*) -> int32_t { return 0; };
+            ops.audio_out_close = [](int32_t) -> int32_t { return 0; };
+            ops.sock_open = [](int32_t d, int32_t t, int32_t p) -> int32_t { return socket(d, t, p); };
+            ops.sock_connect = [](int32_t fd, const struct psc_sockaddr* a, uint32_t) -> int32_t {
+                const auto* in = reinterpret_cast<const struct psc_sockaddr_in*>(a);
+                sockaddr_in dst {}; dst.sin_family = AF_INET; dst.sin_port = in->sin_port; dst.sin_addr.s_addr = in->sin_addr.s_addr;
+                return connect(fd, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+            };
+            ops.sock_fcntl = [](int32_t fd, int32_t cmd, int32_t arg) -> int32_t { return fcntl(fd, cmd, arg); };
+            ops.sock_send = [](int32_t fd, const void* b, size_t l, int32_t f) -> int64_t { return send(fd, b, l, f); };
+            ops.sock_recv = [](int32_t fd, void* b, size_t l, int32_t f) -> int64_t { return recv(fd, b, l, f); };
+            ops.sock_setsockopt = [](int32_t fd, int32_t lv, int32_t op, const void* v, uint32_t ol) -> int32_t { return setsockopt(fd, lv, op, v, ol); };
+            ops.sock_getsockopt = [](int32_t fd, int32_t lv, int32_t op, void* v, uint32_t* ol) -> int32_t {
+                socklen_t sl = *ol; const int rc = getsockopt(fd, lv, op, v, &sl); *ol = sl; return rc;
+            };
+            ops.sock_poll = [](struct psc_pollfd* fds, uint32_t n, int32_t msT) -> int32_t {
+                pollfd h[2] {}; for (uint32_t i = 0; i < n; ++i) { h[i].fd = fds[i].fd; h[i].events = fds[i].events; }
+                const int rc = poll(h, n, msT);
+                for (uint32_t i = 0; i < n; ++i) fds[i].revents = h[i].revents;
+                return rc;
+            };
+            ops.sock_shutdown = [](int32_t fd, int32_t how) -> int32_t { return shutdown(fd, how); };
+            ops.sock_close = [](int32_t fd) -> int32_t { return close(fd); };
+            ops.get_errno = []() -> int32_t { return errno; };
+            ops.err_eintr = EINTR; ops.err_eagain = EAGAIN; ops.err_ewouldblock = EWOULDBLOCK; ops.err_einprogress = EINPROGRESS;
+            ops.f_getfl = F_GETFL; ops.f_setfl = F_SETFL; ops.o_nonblock = O_NONBLOCK;
+            ops.af_inet = AF_INET; ops.sock_stream = SOCK_STREAM; ops.ipproto_tcp = IPPROTO_TCP;
+            ops.tcp_nodelay = TCP_NODELAY; ops.sol_socket = SOL_SOCKET; ops.so_error = SO_ERROR; ops.msg_nosignal = MSG_NOSIGNAL;
+            ops.poll_in = POLLIN; ops.poll_out = POLLOUT; ops.poll_err = POLLERR; ops.poll_hup = POLLHUP; ops.poll_nval = POLLNVAL;
+
+            AudioFrameServer srv;
+            assert(srv.start(0));
+            ops.bridge_port = srv.boundPort();
+            psc_prx_set_host_ops(&ops);
+
+            assert(psc_prx_plugin_load(0, nullptr) == 0);
+            for (int i = 0; i < 100 && !srv.hasClient(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            assert(srv.hasClient());
+            const uint64_t g0 = srv.activeGeneration();
+            std::vector<int16_t> nz(256u * 2u, 900);
+            assert(srv.publishStereoGrain(nz.data(), 256u));
+            std::this_thread::sleep_for(std::chrono::milliseconds(140));
+            assert(srv.hasClient());
+            assert(srv.activeGeneration() == g0);
+            assert(psc_prx_plugin_unload(0, nullptr) == 0);
+            srv.stop();
+        }
+        // 29d: Cross-connection write-barrier test (REL-1): completing an in-flight write from
+        // connection A MUST NEVER credit connection B's PSAF counter!
+        {
+            struct BarrierState {
+                std::mutex mu;
+                std::condition_variable cv;
+                int nonZeroEntered = 0;
+                bool releaseA = false;
+                bool releaseB = false;
+                bool aExited = false;
+                bool bExited = false;
+            };
+            static BarrierState bs;
+            {
+                std::lock_guard<std::mutex> lk(bs.mu);
+                bs.nonZeroEntered = 0;
+                bs.releaseA = false;
+                bs.releaseB = false;
+                bs.aExited = false;
+                bs.bExited = false;
+            }
+            Ps4Audio::HostAudioMockOps bops {};
+            bops.outInit = []() -> int32_t { return 0; };
+            bops.outOpen = [](int32_t, int32_t, int32_t, uint32_t len, uint32_t, uint32_t) -> int32_t {
+                return (len == 512u) ? 12 : -1;
+            };
+            bops.outSetVolume = [](int32_t, int32_t, int32_t*) -> int32_t { return 0; };
+            bops.outGetPortState = [](int32_t, void* st) -> int32_t {
+                uint16_t routed = 1u; std::memcpy(st, &routed, sizeof(routed)); return 0;
+            };
+            bops.outOutput = [](int32_t, const void* ptr) -> int32_t {
+                const auto* s = static_cast<const int16_t*>(ptr);
+                bool nz = false;
+                for (int i = 0; i < 1024; ++i) {
+                    if (s[i] != 0) { nz = true; break; }
+                }
+                if (nz) {
+                    std::unique_lock<std::mutex> lk(bs.mu);
+                    const int id = ++bs.nonZeroEntered;
+                    if (id == 1) {
+                        bs.cv.notify_all();
+                        bs.cv.wait(lk, [&]() { return bs.releaseA; });
+                        bs.aExited = true;
+                        bs.cv.notify_all();
+                    } else if (id == 2) {
+                        bs.cv.notify_all();
+                        bs.cv.wait(lk, [&]() { return bs.releaseB; });
+                        bs.bExited = true;
+                        bs.cv.notify_all();
+                    }
+                }
+                return 0;
+            };
+            bops.outClose = [](int32_t) -> int32_t { return 0; };
+
+            Ps4Audio::setHostAudioMockOps(&bops);
+            AudioConfig acfg;
+            Ps4Audio fg;
+            assert(fg.init(1, acfg, false, false));
+            assert(fg.waitForOutputReady(500));
+            assert(fg.isRelayEligible());
+
+            const int ls = socket(AF_INET, SOCK_STREAM, 0);
+            assert(ls >= 0);
+            int one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            sockaddr_in la {}; la.sin_family = AF_INET; la.sin_port = 0;
+            inet_pton(AF_INET, "127.0.0.1", &la.sin_addr);
+            assert(bind(ls, reinterpret_cast<sockaddr*>(&la), sizeof(la)) == 0);
+            socklen_t ll = sizeof(la); assert(getsockname(ls, reinterpret_cast<sockaddr*>(&la), &ll) == 0);
+            assert(listen(ls, 2) == 0);
+            const uint16_t bport = ntohs(la.sin_port);
+
+            auto sendPsau512 = [](int fd, int16_t sample) {
+                std::vector<uint8_t> pkt(8u + 512u * 4u, 0);
+                const uint32_t hdr[2] { kAudioPacketMagic, 512u };
+                std::memcpy(pkt.data(), hdr, 8u);
+                int16_t* pcm = reinterpret_cast<int16_t*>(pkt.data() + 8u);
+                for (int i = 0; i < 1024; ++i) pcm[i] = sample;
+                assert(send(fd, pkt.data(), pkt.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(pkt.size()));
+            };
+            auto recvExact8 = [](int fd, uint32_t out[2], int timeoutMs) -> bool {
+                uint8_t buf[8] {}; size_t got = 0;
+                const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+                while (got < 8u && std::chrono::steady_clock::now() < dl) {
+                    pollfd pf { fd, POLLIN, 0 };
+                    if (poll(&pf, 1, 10) > 0 && (pf.revents & POLLIN) != 0) {
+                        const ssize_t n = recv(fd, buf + got, 8u - got, 0);
+                        if (n <= 0) return false;
+                        got += static_cast<size_t>(n);
+                    }
+                }
+                if (got != 8u) return false;
+                std::memcpy(out, buf, 8u);
+                return true;
+            };
+
+            std::atomic<bool> sawPrematurePsafOnB{false};
+            std::atomic<bool> sawExact512OnB{false};
+            std::thread bSrv([&]() {
+                // Connection A: receive PSAI, send 512-frame active PCM, wait until blocked inside outOutput #1.
+                const int cA = accept(ls, nullptr, nullptr);
+                assert(cA >= 0);
+                uint32_t ack[2] {};
+                assert(recvExact8(cA, ack, 1000) && ack[0] == kAudioAckIdleMagic);
+                sendPsau512(cA, 1500);
+                {
+                    std::unique_lock<std::mutex> lk(bs.mu);
+                    assert(bs.cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return bs.nonZeroEntered >= 1; }));
+                }
+                close(cA);
+
+                // Connection B: accept reconnect, receive PSAI, send 512-frame active PCM.
+                pollfd lp { ls, POLLIN, 0 };
+                assert(poll(&lp, 1, 2000) > 0);
+                const int cB = accept(ls, nullptr, nullptr);
+                assert(cB >= 0);
+                assert(recvExact8(cB, ack, 1000) && ack[0] == kAudioAckIdleMagic);
+                sendPsau512(cB, 2500);
+
+                // Release ONLY A's blocked write while keeping B's write blocked!
+                {
+                    std::lock_guard<std::mutex> lk(bs.mu);
+                    bs.releaseA = true;
+                    bs.cv.notify_all();
+                }
+                {
+                    std::unique_lock<std::mutex> lk(bs.mu);
+                    assert(bs.cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() { return bs.aExited; }));
+                }
+
+                // Wait 40ms: NO positive PSAF may arrive on B before B's write is released!
+                const auto waitEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+                while (std::chrono::steady_clock::now() < waitEnd) {
+                    uint32_t bAck[2] {};
+                    if (recvExact8(cB, bAck, 15)) {
+                        if (bAck[0] == kAudioAckFramesMagic && bAck[1] > 0u) {
+                            sawPrematurePsafOnB.store(true);
+                        }
+                    }
+                }
+
+                // Release B's blocked write -> MUST receive exact PSAF 512!
+                {
+                    std::lock_guard<std::mutex> lk(bs.mu);
+                    bs.releaseB = true;
+                    bs.cv.notify_all();
+                }
+                const auto exactDl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+                while (std::chrono::steady_clock::now() < exactDl && !sawExact512OnB.load()) {
+                    uint32_t bAck[2] {};
+                    if (recvExact8(cB, bAck, 50) && bAck[0] == kAudioAckFramesMagic && bAck[1] == 512u) {
+                        sawExact512OnB.store(true);
+                    }
+                }
+                close(cB);
+                close(ls);
+            });
+
+            AudioFrameClient cli;
+            cli.setActive(true, &fg, bport);
+            bSrv.join();
+            // Unblock any stragglers before shutdown.
+            {
+                std::lock_guard<std::mutex> lk(bs.mu);
+                bs.releaseA = true;
+                bs.releaseB = true;
+                bs.cv.notify_all();
+            }
+            cli.setActive(false, nullptr);
+            fg.shutdown();
+            Ps4Audio::setHostAudioMockOps(nullptr);
+            assert(!sawPrematurePsafOnB.load());
+            assert(sawExact512OnB.load());
+        }
+        // 29e: Concurrent generation churn, backlog discard tracking & clean shutdown.
+        {
+            AudioConfig acfg;
+            Ps4Audio aud;
+            assert(aud.init(1, acfg, false, false));
+            const uint64_t g1 = aud.beginRelaySession();
+            std::vector<int16_t> big(960u * 2u, 300);
+            for (int i = 0; i < 6; ++i) {
+                (void)aud.writeRelayStereoSamples(g1, big.data(), big.size());
+            }
+            assert(aud.relaySessionDroppedFrames(g1) > 0u);
+            aud.endRelaySession(g1);
+            assert(!aud.writeRelayStereoSamples(g1, big.data(), big.size()));
+            assert(aud.relaySessionFramesPlayed(g1) == 0u);
+            const uint64_t g2 = aud.beginRelaySession();
+            assert(g2 > g1);
+            assert(aud.relaySessionDroppedFrames(g2) == 0u);
+            aud.shutdown();
+        }
+    }
+
+    // 30. IPC-1 DaemonRuntime retry after IPC bind failure (unconditional via ephemeral port).
+    {
+        const int blocker = socket(AF_INET, SOCK_STREAM, 0);
+        assert(blocker >= 0);
+        int one = 1;
+        setsockopt(blocker, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in ba {};
+        ba.sin_family = AF_INET;
+        ba.sin_port = 0;
+        ba.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(bind(blocker, reinterpret_cast<sockaddr*>(&ba), sizeof(ba)) == 0);
+        socklen_t bl = sizeof(ba);
+        assert(getsockname(blocker, reinterpret_cast<sockaddr*>(&ba), &bl) == 0);
+        assert(listen(blocker, 1) == 0);
+        const uint16_t testPort = ntohs(ba.sin_port);
+
+        DaemonRuntime rt;
+        assert(rt.start(1, false, true, testPort));
+        for (int i = 0; i < 100 && rt.isRunning(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        assert(!rt.isRunning());
+        rt.stop();  // Must join cleanly even after worker cleared running_.
+        close(blocker);
+
+        assert(rt.start(1, false, true, testPort));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        assert(rt.isRunning());
+        rt.stop();
+        assert(!rt.isRunning());
+    }
+
+    // 31. UPD-1 strict SemVer leading-zero rejection & field-state distinction.
+    {
+        using ipc::compareDaemonVersion;
+        assert(compareDaemonVersion("01.6.1", "1.6.2") == DaemonVersionRelation::Unknown);
+        assert(compareDaemonVersion("1.06.1", "1.6.2") == DaemonVersionRelation::Unknown);
+        assert(compareDaemonVersion("0.1.0", "1.6.2") == DaemonVersionRelation::Older);
+
+        DaemonStateSnapshot s;
+        s.daemonVersion = "1.6.2";
+        s.daemonInstanceId = "boot-42-1";
+        const auto j = ipc::makeEventStateSnapshot(s);
+        DaemonStateSnapshot pFull; assert(ipc::parseStateSnapshotSafe(j, pFull));
+        assert(pFull.daemonInstanceId == "boot-42-1");
+
+        nlohmann::json missing = j; missing.erase("daemon_version");
+        DaemonStateSnapshot pMissing; assert(ipc::parseStateSnapshotSafe(missing, pMissing));
+        assert(compareDaemonVersion(pMissing, "1.6.2") == DaemonVersionRelation::Legacy);
+
+        nlohmann::json nullVer = j; nullVer["daemon_version"] = nullptr;
+        DaemonStateSnapshot pNull; assert(ipc::parseStateSnapshotSafe(nullVer, pNull));
+        assert(compareDaemonVersion(pNull, "1.6.2") == DaemonVersionRelation::Unknown);
+
+        nlohmann::json intVer = j; intVer["daemon_version"] = 123;
+        DaemonStateSnapshot pInt; assert(ipc::parseStateSnapshotSafe(intVer, pInt));
+        assert(compareDaemonVersion(pInt, "1.6.2") == DaemonVersionRelation::Unknown);
+
+        nlohmann::json emptyVer = j; emptyVer["daemon_version"] = "";
+        DaemonStateSnapshot pEmpty; assert(ipc::parseStateSnapshotSafe(emptyVer, pEmpty));
+        assert(compareDaemonVersion(pEmpty, "1.6.2") == DaemonVersionRelation::Unknown);
+    }
+
+    // 32. VideoFrameServer::stop() with stalled receiver must return promptly (<400ms).
+    {
+        VideoFrameServer vs;
+        assert(vs.start(0));
+        const uint16_t vport = vs.boundPort();
+        assert(vport > 0);
+
+        const int stalledCli = socket(AF_INET, SOCK_STREAM, 0);
+        assert(stalledCli >= 0);
+        int smallRcv = 4096;
+        setsockopt(stalledCli, SOL_SOCKET, SO_RCVBUF, &smallRcv, sizeof(smallRcv));
+        sockaddr_in va {};
+        va.sin_family = AF_INET;
+        va.sin_port = htons(vport);
+        inet_pton(AF_INET, "127.0.0.1", &va.sin_addr);
+        assert(connect(stalledCli, reinterpret_cast<sockaddr*>(&va), sizeof(va)) == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+        // Saturate the stalled client's socket send buffer with 64 KiB packets.
+        std::vector<uint8_t> bigFrame(64u * 1024u, 0x42);
+        for (int i = 0; i < 40; ++i) {
+            vs.publishCompressedFrame(101u, bigFrame.data(), bigFrame.size());
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        vs.stop();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        close(stalledCli);
+        assert(elapsedMs < 400);
     }
 
     std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice, stream, chat-image, PRX & FTP regression tests passed!" << std::endl;

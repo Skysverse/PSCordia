@@ -284,7 +284,7 @@ if(PS4)
         message(FATAL_ERROR "Missing ${PKG_STAGING_DIR}/sce_sys/icon0.png")
     endif()
 
-    set(PSCORDIA_APP_VER "01.61" CACHE STRING "PS4 param.sfo APP_VER (XX.YY)")
+    set(PSCORDIA_APP_VER "01.62" CACHE STRING "PS4 param.sfo APP_VER (XX.YY)")
     add_dependencies(pscordia_ui pscordiad_self pscordia_audio_prx)
     add_self(pscordia_ui)
     # ATTRIBUTE bit 1 (0x2): assign Cross (X) as Enter in PS4 Common Dialog / IME keyboard.
@@ -319,14 +319,20 @@ else()
         find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
         add_executable(pscordia_tests
             tests/test_core.cpp
+            src/daemon/daemon_runtime.cpp
             src/platform/ps4_audio.cpp
             src/platform/ps4_daemon_installer.cpp
+            src/platform/ps4_game_tracker.cpp
+            src/platform/ps4_notifier.cpp
             src/platform/ps4_random.cpp
+            src/ipc/ipc_server.cpp
             src/ipc/audio_frame_bridge.cpp
             src/ipc/video_frame_bridge.cpp
             src/platform/ps4_video_capture.cpp
             src/discord/auth_profile.cpp
             src/discord/curl_tls.cpp
+            src/discord/gateway_client.cpp
+            src/discord/rest_client.cpp
             src/discord/tls_websocket.cpp
             src/voice/dave_session.cpp
             src/voice/voice_engine.cpp

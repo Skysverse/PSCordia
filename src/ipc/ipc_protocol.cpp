@@ -1,5 +1,7 @@
 #include "pscordia/ipc/ipc_protocol.hpp"
 
+#include <charconv>
+
 namespace pscordia {
 namespace ipc {
 
@@ -72,6 +74,9 @@ nlohmann::json makeEventStateSnapshot(const DaemonStateSnapshot& s) {
         {"voice_status", static_cast<int>(s.voiceStatus)},
         {"dave_enabled", s.daveEnabled},
         {"dave_active", s.daveActive},
+        {"is_embedded", s.isEmbedded},
+        {"daemon_version", s.daemonVersion},
+        {"daemon_instance_id", s.daemonInstanceId},
         {"mic_muted", s.micMuted},
         {"mic_rms", s.micRms},
         {"rx_rms", s.rxRms},
@@ -195,15 +200,110 @@ nlohmann::json makeEventError(const std::string& message) {
     return {{"event", "error"}, {"message", message}};
 }
 
+namespace {
+
+bool parseStrictSemVer3(const std::string& text, uint32_t out[3]) {
+    if (text.empty()) {
+        return false;
+    }
+    const char* p = text.data();
+    const char* const end = p + text.size();
+    for (int part = 0; part < 3; ++part) {
+        if (p >= end || *p < '0' || *p > '9') {
+            return false;
+        }
+        uint32_t val = 0;
+        const auto res = std::from_chars(p, end, val);
+        if (res.ec != std::errc{} || res.ptr == p || val > 99999u) {
+            return false;
+        }
+        // SemVer 2.0.0 rule 2: numeric identifiers MUST NOT include leading zeros.
+        if ((res.ptr - p) > 1 && *p == '0') {
+            return false;
+        }
+        out[part] = val;
+        p = res.ptr;
+        if (part < 2) {
+            if (p >= end || *p != '.') {
+                return false;
+            }
+            ++p;
+        }
+    }
+    return p == end;
+}
+
+std::string jsonStringOrEmpty(const nlohmann::json& j, const char* key) {
+    const auto it = j.find(key);
+    if (it != j.end() && it->is_string()) {
+        return it->get<std::string>();
+    }
+    return "";
+}
+
+bool jsonBoolOr(const nlohmann::json& j, const char* key, bool fallback) {
+    const auto it = j.find(key);
+    if (it != j.end() && it->is_boolean()) {
+        return it->get<bool>();
+    }
+    return fallback;
+}
+
+}  // namespace
+
+DaemonVersionRelation compareDaemonVersion(const std::string& remoteVer,
+                                             const std::string& localVer) {
+    if (remoteVer.empty()) {
+        return DaemonVersionRelation::Legacy;
+    }
+    uint32_t rem[3] {};
+    uint32_t loc[3] {};
+    if (!parseStrictSemVer3(remoteVer, rem) || !parseStrictSemVer3(localVer, loc)) {
+        return DaemonVersionRelation::Unknown;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (rem[i] < loc[i]) return DaemonVersionRelation::Older;
+        if (rem[i] > loc[i]) return DaemonVersionRelation::Newer;
+    }
+    return DaemonVersionRelation::Same;
+}
+
+DaemonVersionRelation compareDaemonVersion(const DaemonStateSnapshot& snap,
+                                             const std::string& localVer) {
+    if (snap.daemonVersionFieldState == DaemonVersionFieldState::InvalidType) {
+        return DaemonVersionRelation::Unknown;
+    }
+    if (snap.daemonVersionFieldState == DaemonVersionFieldState::Missing) {
+        return DaemonVersionRelation::Legacy;
+    }
+    if (snap.daemonVersion.empty()) {
+        return DaemonVersionRelation::Unknown;
+    }
+    return compareDaemonVersion(snap.daemonVersion, localVer);
+}
+
 DaemonStateSnapshot parseStateSnapshot(const nlohmann::json& j) {
     DaemonStateSnapshot s;
-    s.configLoaded = j.value("config_loaded", false);
-    s.configError = j.value("config_error", "");
+    s.configLoaded = jsonBoolOr(j, "config_loaded", false);
+    s.configError = jsonStringOrEmpty(j, "config_error");
     s.gatewayStatus = static_cast<ConnectionStatus>(j.value("gateway_status", 0));
     s.voiceStatus = static_cast<VoiceStatus>(j.value("voice_status", 0));
-    s.daveEnabled = j.value("dave_enabled", false);
-    s.daveActive = j.value("dave_active", false);
-    s.micMuted = j.value("mic_muted", false);
+    s.daveEnabled = jsonBoolOr(j, "dave_enabled", false);
+    s.daveActive = jsonBoolOr(j, "dave_active", false);
+    s.isEmbedded = jsonBoolOr(j, "is_embedded", false);
+    const auto dvIt = j.find("daemon_version");
+    if (dvIt == j.end()) {
+        s.daemonVersionFieldState = DaemonVersionFieldState::Missing;
+        s.daemonVersion.clear();
+    } else if (dvIt->is_string()) {
+        s.daemonVersionFieldState = DaemonVersionFieldState::ValidString;
+        s.daemonVersion = dvIt->get<std::string>();
+    } else {
+        s.daemonVersionFieldState = DaemonVersionFieldState::InvalidType;
+        s.daemonVersion.clear();
+    }
+    s.daemonInstanceId = jsonStringOrEmpty(j, "daemon_instance_id");
+    s.micMuted = jsonBoolOr(j, "mic_muted", false);
     s.micRms = j.value("mic_rms", 0.0f);
     s.rxRms = j.value("rx_rms", 0.0f);
 
@@ -242,6 +342,18 @@ DaemonStateSnapshot parseStateSnapshot(const nlohmann::json& j) {
         }
     }
     return s;
+}
+
+bool parseStateSnapshotSafe(const nlohmann::json& j, DaemonStateSnapshot& out) {
+    if (!j.is_object()) {
+        return false;
+    }
+    try {
+        out = parseStateSnapshot(j);
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 }  // namespace ipc

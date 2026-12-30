@@ -41,13 +41,14 @@ public:
 
     bool start(uint16_t port = kDefaultVideoPort);
     void stop();
+    uint16_t boundPort() const { return port_.load(std::memory_order_relaxed); }
 
     void publishCompressedFrame(uint32_t codecId, const uint8_t* data, size_t len);
 
 private:
     void runLoop();
 
-    uint16_t port_ = kDefaultVideoPort;
+    std::atomic<uint16_t> port_{kDefaultVideoPort};
     int listenFd_ = -1;
     std::atomic<bool> running_{false};
     std::atomic<bool> clientConnected_{false};

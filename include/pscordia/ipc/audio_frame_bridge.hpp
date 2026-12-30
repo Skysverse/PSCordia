@@ -17,9 +17,9 @@ constexpr uint32_t kAudioPacketMagic = 0x50534155u;      // "PSAU"
 constexpr uint32_t kAudioAckMagic = 0x5053414Bu;         // "PSAK" (legacy accepted AudioOut progress)
 constexpr uint32_t kAudioAckFramesMagic = 0x46415350u;   // "PSAF" (cumulative played real frames)
 constexpr uint32_t kAudioAckIdleMagic = 0x49415350u;     // "PSAI" (silence liveness only)
-constexpr uint64_t kAudioAckLeaseTimeoutUs = 75000ULL;   // 75 ms internal lease (<=95 ms incl. daemon grain)
+constexpr uint64_t kAudioAckLeaseTimeoutUs = 80000ULL;   // 80 ms internal lease (<=95 ms incl. daemon grain)
 constexpr uint64_t kMaxAudioGrainAgeUs = 45000ULL;
-constexpr int64_t kAudioAckLeaseTimeoutMs = 75;
+constexpr int64_t kAudioAckLeaseTimeoutMs = 80;
 
 /**
  * Localhost TCP relay for forwarding mixed 48 kHz stereo PCM grains from the
@@ -66,6 +66,7 @@ public:
 
     bool start(uint16_t port = kDefaultAudioBridgePort);
     void stop();
+    bool isRunning() const { return running_.load(std::memory_order_acquire); }
     void setClockUs(ClockUsFn fn) { clockFn_.store(fn, std::memory_order_relaxed); }
     uint16_t boundPort() const { return port_.load(std::memory_order_relaxed); }
 
@@ -73,6 +74,9 @@ public:
     uint64_t activeGeneration() const { return activeGen_.load(std::memory_order_relaxed); }
     bool publishStereoGrain(const int16_t* stereoSamples, uint32_t frameCount);
     std::vector<BridgeDiagEvent> snapshotDiagRing() const;
+
+    // Shared 64-bit generation PSAF validator (also exercised directly by wrap-around tests).
+    static bool advancePsafAck(uint32_t seq, uint64_t sentFrames, uint64_t& inOutPlayedFrames);
 
 private:
     struct AudioGrainPacket {
@@ -85,6 +89,7 @@ private:
     void recordDiagEvent(const BridgeDiagEvent& ev);
     void runLoop();
 
+    std::mutex lifecycleMutex_;
     std::atomic<uint16_t> port_{kDefaultAudioBridgePort};
     std::atomic<ClockUsFn> clockFn_{nullptr};
     int listenFd_ = -1;  // Owned exclusively by worker_ once started; closed on exit of runLoop().
