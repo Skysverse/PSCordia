@@ -21,6 +21,12 @@ enum class DaemonVersionRelation : uint8_t {
     Newer = 4
 };
 
+enum class DaemonVersionFieldState : uint8_t {
+    Missing = 0,
+    ValidString = 1,
+    InvalidType = 2
+};
+
 struct DaemonStateSnapshot {
     bool configLoaded = false;
     std::string configError;
@@ -30,6 +36,7 @@ struct DaemonStateSnapshot {
     bool daveActive = false;
     bool isEmbedded = false;
     std::string daemonVersion;
+    DaemonVersionFieldState daemonVersionFieldState = DaemonVersionFieldState::Missing;
     bool micMuted = false;
     float micRms = 0.0f;
     float rxRms = 0.0f;
@@ -93,6 +100,8 @@ nlohmann::json makeEventAudioDiag(const std::string& status);
 nlohmann::json makeEventError(const std::string& message);
 
 DaemonVersionRelation compareDaemonVersion(const std::string& remoteVer,
+                                             const std::string& localVer = kDaemonBuildVersion);
+DaemonVersionRelation compareDaemonVersion(const DaemonStateSnapshot& snap,
                                              const std::string& localVer = kDaemonBuildVersion);
 DaemonStateSnapshot parseStateSnapshot(const nlohmann::json& j);
 bool parseStateSnapshotSafe(const nlohmann::json& j, DaemonStateSnapshot& out);

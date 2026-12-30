@@ -18,8 +18,15 @@ IpcServer::~IpcServer() {
 }
 
 bool IpcServer::start(uint16_t port, CommandHandler onCommand) {
-    if (running_.load()) {
+    if (running_.load(std::memory_order_acquire)) {
         return true;
+    }
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+    if (listenFd_ >= 0) {
+        close(listenFd_);
+        listenFd_ = -1;
     }
 
     port_ = port;
@@ -61,17 +68,20 @@ bool IpcServer::start(uint16_t port, CommandHandler onCommand) {
         return false;
     }
 
-    running_.store(true);
-    thread_.start([this]() { acceptAndPollLoop(); });
+    running_.store(true, std::memory_order_release);
+    if (!thread_.start([this]() { acceptAndPollLoop(); })) {
+        PSC_LOG_ERROR("IPC", "IpcServer thread_.start() failed; closing listen socket");
+        running_.store(false, std::memory_order_release);
+        close(listenFd_);
+        listenFd_ = -1;
+        return false;
+    }
     PSC_LOG_INFO("IPC", "IpcServer listening on 127.0.0.1:" + std::to_string(port_));
     return true;
 }
 
 void IpcServer::stop() {
-    if (!running_.exchange(false)) {
-        return;
-    }
-
+    running_.store(false, std::memory_order_release);
     if (thread_.joinable()) {
         thread_.join();
     }

@@ -66,6 +66,7 @@ public:
 
     bool start(uint16_t port = kDefaultAudioBridgePort);
     void stop();
+    bool isRunning() const { return running_.load(std::memory_order_acquire); }
     void setClockUs(ClockUsFn fn) { clockFn_.store(fn, std::memory_order_relaxed); }
     uint16_t boundPort() const { return port_.load(std::memory_order_relaxed); }
 
@@ -73,6 +74,9 @@ public:
     uint64_t activeGeneration() const { return activeGen_.load(std::memory_order_relaxed); }
     bool publishStereoGrain(const int16_t* stereoSamples, uint32_t frameCount);
     std::vector<BridgeDiagEvent> snapshotDiagRing() const;
+
+    // Shared 64-bit generation PSAF validator (also exercised directly by wrap-around tests).
+    static bool advancePsafAck(uint32_t seq, uint64_t sentFrames, uint64_t& inOutPlayedFrames);
 
 private:
     struct AudioGrainPacket {
@@ -85,6 +89,7 @@ private:
     void recordDiagEvent(const BridgeDiagEvent& ev);
     void runLoop();
 
+    std::mutex lifecycleMutex_;
     std::atomic<uint16_t> port_{kDefaultAudioBridgePort};
     std::atomic<ClockUsFn> clockFn_{nullptr};
     int listenFd_ = -1;  // Owned exclusively by worker_ once started; closed on exit of runLoop().

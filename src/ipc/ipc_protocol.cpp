@@ -216,6 +216,10 @@ bool parseStrictSemVer3(const std::string& text, uint32_t out[3]) {
         if (res.ec != std::errc{} || res.ptr == p || val > 99999u) {
             return false;
         }
+        // SemVer 2.0.0 rule 2: numeric identifiers MUST NOT include leading zeros.
+        if ((res.ptr - p) > 1 && *p == '0') {
+            return false;
+        }
         out[part] = val;
         p = res.ptr;
         if (part < 2) {
@@ -263,6 +267,20 @@ DaemonVersionRelation compareDaemonVersion(const std::string& remoteVer,
     return DaemonVersionRelation::Same;
 }
 
+DaemonVersionRelation compareDaemonVersion(const DaemonStateSnapshot& snap,
+                                             const std::string& localVer) {
+    if (snap.daemonVersionFieldState == DaemonVersionFieldState::InvalidType) {
+        return DaemonVersionRelation::Unknown;
+    }
+    if (snap.daemonVersionFieldState == DaemonVersionFieldState::Missing) {
+        return DaemonVersionRelation::Legacy;
+    }
+    if (snap.daemonVersion.empty()) {
+        return DaemonVersionRelation::Unknown;
+    }
+    return compareDaemonVersion(snap.daemonVersion, localVer);
+}
+
 DaemonStateSnapshot parseStateSnapshot(const nlohmann::json& j) {
     DaemonStateSnapshot s;
     s.configLoaded = jsonBoolOr(j, "config_loaded", false);
@@ -272,7 +290,17 @@ DaemonStateSnapshot parseStateSnapshot(const nlohmann::json& j) {
     s.daveEnabled = jsonBoolOr(j, "dave_enabled", false);
     s.daveActive = jsonBoolOr(j, "dave_active", false);
     s.isEmbedded = jsonBoolOr(j, "is_embedded", false);
-    s.daemonVersion = jsonStringOrEmpty(j, "daemon_version");
+    const auto dvIt = j.find("daemon_version");
+    if (dvIt == j.end()) {
+        s.daemonVersionFieldState = DaemonVersionFieldState::Missing;
+        s.daemonVersion.clear();
+    } else if (dvIt->is_string()) {
+        s.daemonVersionFieldState = DaemonVersionFieldState::ValidString;
+        s.daemonVersion = dvIt->get<std::string>();
+    } else {
+        s.daemonVersionFieldState = DaemonVersionFieldState::InvalidType;
+        s.daemonVersion.clear();
+    }
     s.micMuted = jsonBoolOr(j, "mic_muted", false);
     s.micRms = j.value("mic_rms", 0.0f);
     s.rxRms = j.value("rx_rms", 0.0f);

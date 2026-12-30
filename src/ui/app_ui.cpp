@@ -1249,8 +1249,14 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
                                 ? tr(es, "NO DAVE! [X] Update", "SIN DAVE! [X] Actualizar")
                                 : (state.daemonOutdated
                                       ? tr(es, "OUTDATED! [X] Update", "DESACTUALIZADO! [X] Actualizar")
-                                      : tr(es, "Active — [X] Update", "Activo — [X] Actualizar"))))
-                    : tr(es, "[X] Install (GoldHEN FTP)", "[X] Instalar (FTP GoldHEN)")),
+                                      : (state.confirmDowngradeArmed
+                                            ? tr(es, "Confirm downgrade [X]", "Confirmar bajar [X]")
+                                            : (state.daemonNewer
+                                                  ? tr(es, "Newer — [X] Downgrade", "Mas nuevo — [X] Bajar")
+                                                  : tr(es, "Active — [X] Update", "Activo — [X] Actualizar"))))))
+                    : (state.daemonConnected && !state.hasValidSnapshot
+                          ? tr(es, "Checking daemon...", "Comprobando daemon...")
+                          : tr(es, "[X] Install (GoldHEN FTP)", "[X] Instalar (FTP GoldHEN)"))),
           3 },
         { "Save & Apply Settings", "Guardar y Aplicar Ajustes",
           tr(es, "Press [X]", "Pulsa [X]"), 2 }

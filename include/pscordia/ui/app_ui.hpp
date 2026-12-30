@@ -25,8 +25,11 @@ struct UiViewState {
     bool daemonConnected = false;
     bool daemonIsExternal = false;
     bool daemonOutdated = false;
+    bool daemonNewer = false;
+    bool confirmDowngradeArmed = false;
     bool hasValidSnapshot = false;
     bool installPendingRestart = false;
+    std::string installedReceiptVersion;
     DaemonStateSnapshot snapshot;
     UiPane activePane = UiPane::Guilds;
     // Rail index 0 = Direct Messages (@me); indices 1..N = snapshot.guilds[0..N-1]

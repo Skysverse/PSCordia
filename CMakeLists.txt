@@ -319,14 +319,20 @@ else()
         find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
         add_executable(pscordia_tests
             tests/test_core.cpp
+            src/daemon/daemon_runtime.cpp
             src/platform/ps4_audio.cpp
             src/platform/ps4_daemon_installer.cpp
+            src/platform/ps4_game_tracker.cpp
+            src/platform/ps4_notifier.cpp
             src/platform/ps4_random.cpp
+            src/ipc/ipc_server.cpp
             src/ipc/audio_frame_bridge.cpp
             src/ipc/video_frame_bridge.cpp
             src/platform/ps4_video_capture.cpp
             src/discord/auth_profile.cpp
             src/discord/curl_tls.cpp
+            src/discord/gateway_client.cpp
+            src/discord/rest_client.cpp
             src/discord/tls_websocket.cpp
             src/voice/dave_session.cpp
             src/voice/voice_engine.cpp

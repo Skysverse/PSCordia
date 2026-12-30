@@ -132,14 +132,18 @@ int main(int /*argc*/, char* /*argv*/[]) {
     // Single-phase async GoldHEN FTP installer state (THR-1 / UPD-2).
     enum class InstallPhase : int { Idle = 0, Running = 1, Finished = 2 };
     std::atomic<int> installPhase{static_cast<int>(InstallPhase::Idle)};
+    std::atomic<bool> cancelInstall{false};
     std::mutex installMsgMutex;
     std::string installResultMsg;
     bool installResultOk = false;
     LargeStackThread installThread;
 
     uint64_t nextFgAudioRetryMs = 0;
+    uint64_t nextEmbeddedRetryMs = 0;
+    uint64_t embeddedRetryBackoffMs = 1000;
 
     UiViewState view;
+    view.installedReceiptVersion = readInstalledDaemonReceiptVersion();
     view.uiSpanish = (localCfg.uiLanguage == "es");
     view.uiTheme = localCfg.uiTheme;
     view.autoOpenStage = localCfg.autoOpenStage;
@@ -185,7 +189,6 @@ int main(int /*argc*/, char* /*argv*/[]) {
         localCfg.uiTheme = view.uiTheme;
         localCfg.autoOpenStage = view.autoOpenStage;
         localCfg.notificationsEnabled = view.notificationsEnabled;
-        localCfg.audio.outputPort = view.audioOutputPort;
         localCfg.stream.quality = view.streamQuality;
         localCfg.audio.startMuted = view.startMuted;
 
@@ -252,6 +255,8 @@ int main(int /*argc*/, char* /*argv*/[]) {
             if (finishedOk) {
                 view.installPendingRestart = true;
                 view.daemonOutdated = false;
+                view.confirmDowngradeArmed = false;
+                view.installedReceiptVersion = readInstalledDaemonReceiptVersion();
             }
             view.settingsNotice = finishedMsg;
             installPhase.store(static_cast<int>(InstallPhase::Idle), std::memory_order_release);
@@ -264,17 +269,30 @@ int main(int /*argc*/, char* /*argv*/[]) {
             sys.tryLaunchDaemon("PSCD00002");
         }
         const uint64_t fallbackDelayMs = daemonInstalled ? 5000u : 200u;
-        if (!ipcClient.isConnected() && !embeddedDaemon.isRunning() && (nowMs - uiStartMs) >= fallbackDelayMs) {
+        if (!ipcClient.isConnected() && !embeddedDaemon.isRunning() &&
+            (nowMs - uiStartMs) >= fallbackDelayMs && nowMs >= nextEmbeddedRetryMs) {
             PSC_LOG_INFO("UI-MAIN", "Starting embedded DaemonRuntime (closing PSCordia stops voice/call; install PSCD00002 for background audio in games)");
-            embeddedDaemon.start(sys.userId(), true, true);
+            if (embeddedDaemon.start(sys.userId(), true, true)) {
+                embeddedRetryBackoffMs = 1000;
+                nextEmbeddedRetryMs = nowMs + 1000;
+            } else {
+                nextEmbeddedRetryMs = nowMs + embeddedRetryBackoffMs;
+                embeddedRetryBackoffMs = std::min<uint64_t>(5000, embeddedRetryBackoffMs * 2);
+            }
         }
         view.daemonConnected = ipcClient.isConnected();
         if (!view.daemonConnected) {
+            if (view.hasValidSnapshot) {
+                view.snapshot = DaemonStateSnapshot{};
+            }
             view.hasValidSnapshot = false;
             view.daemonOutdated = false;
+            view.daemonNewer = false;
+            view.confirmDowngradeArmed = false;
         }
+        // Wait for confirmed identity snapshot before classifying daemon as external and opening fgAudio (IPC-1).
         view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning() &&
-                                (!view.hasValidSnapshot || !view.snapshot.isEmbedded);
+                                view.hasValidSnapshot && !view.snapshot.isEmbedded;
         if (view.daemonIsExternal && !fgAudioActive && nowMs >= nextFgAudioRetryMs) {
             if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
                 fgAudio.waitForOutputReady(250)) {
@@ -304,7 +322,10 @@ int main(int /*argc*/, char* /*argv*/[]) {
 
         nlohmann::json ipcEv;
         while (ipcClient.popEvent(ipcEv)) {
-            const std::string evName = ipcEv.value("event", "");
+            if (!ipcEv.is_object() || !ipcEv.contains("event") || !ipcEv["event"].is_string()) {
+                continue;
+            }
+            const std::string evName = ipcEv["event"].get<std::string>();
             if (evName == "state_snapshot") {
                 DaemonStateSnapshot parsedSnap;
                 if (ipc::parseStateSnapshotSafe(ipcEv, parsedSnap)) {
@@ -312,9 +333,19 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     view.hasValidSnapshot = true;
                     view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning() && !view.snapshot.isEmbedded;
                     const DaemonVersionRelation verRel =
-                        ipc::compareDaemonVersion(view.snapshot.daemonVersion, kDaemonBuildVersion);
-                    // Notice-only update detection (UPD-1 / FTP-1): warn on Older/Legacy external daemon,
-                    // never silently downgrade Newer or write automatically without user consent.
+                        ipc::compareDaemonVersion(view.snapshot, kDaemonBuildVersion);
+                    if (view.daemonIsExternal) {
+                        if (verRel == DaemonVersionRelation::Same || verRel == DaemonVersionRelation::Newer) {
+                            view.installPendingRestart = false;
+                        } else if (!view.installedReceiptVersion.empty() &&
+                                   view.installedReceiptVersion == kDaemonBuildVersion &&
+                                   (verRel == DaemonVersionRelation::Older || verRel == DaemonVersionRelation::Legacy)) {
+                            view.installPendingRestart = true;
+                        }
+                    }
+                    view.daemonNewer = view.daemonIsExternal && (verRel == DaemonVersionRelation::Newer);
+                    // Notice-only update detection (UPD-1 / FTP-1): warn ONLY on Older/Legacy external daemon,
+                    // never on Unknown or Newer.
                     view.daemonOutdated = view.daemonIsExternal && !view.installPendingRestart &&
                                           (verRel == DaemonVersionRelation::Older ||
                                            verRel == DaemonVersionRelation::Legacy);
@@ -640,10 +671,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
             } else if (view.showSettingsOverlay) {
                 if (pad.justPressed(PadButton::Circle)) {
                     view.showSettingsOverlay = false;
+                    view.confirmDowngradeArmed = false;
                 } else if (pad.justPressed(PadButton::Up)) {
                     view.selectedSettingIdx = (view.selectedSettingIdx + 9) % 10;
+                    view.confirmDowngradeArmed = false;
                 } else if (pad.justPressed(PadButton::Down)) {
                     view.selectedSettingIdx = (view.selectedSettingIdx + 1) % 10;
+                    view.confirmDowngradeArmed = false;
                 } else if (pad.justPressed(PadButton::Left) || pad.justPressed(PadButton::Right) ||
                            pad.justPressed(PadButton::Cross)) {
                     const int dir = pad.justPressed(PadButton::Left) ? -1 : 1;
@@ -683,15 +717,14 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         view.autoOpenStage = !view.autoOpenStage;
                         localCfg.autoOpenStage = view.autoOpenStage;
                     } else if (view.selectedSettingIdx == 3 && pad.justPressed(PadButton::Cross)) {
-                        if (view.daemonConnected) {
-                            ipcClient.sendCommand(ipc::makeCmdTestAudio());
+                        if (view.daemonConnected && ipcClient.sendCommand(ipc::makeCmdTestAudio())) {
                             view.settingsNotice = view.uiSpanish
                                 ? "Tono de prueba enviado (Audio Auto: App + XMB + Juego)."
                                 : "Test chime sent (Auto Audio: UI + XMB + Game).";
                         } else {
                             view.settingsNotice = view.uiSpanish
-                                ? "Daemon desconectado — no se pudo enviar el tono."
-                                : "Daemon disconnected — could not send test chime.";
+                                ? "No se pudo enviar el tono (daemon desconectado o error IPC)."
+                                : "Could not send test chime (daemon disconnected or IPC error).";
                         }
                     } else if (view.selectedSettingIdx == 4) {
                         constexpr StreamQualityPreset kPresets[4] = {
@@ -751,47 +784,55 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     } else if (view.selectedSettingIdx == 7 && pad.justPressed(PadButton::Cross)) {
                         openQrLogin();
                     } else if (view.selectedSettingIdx == 8 && pad.justPressed(PadButton::Cross)) {
-                        int expectedIdle = static_cast<int>(InstallPhase::Idle);
-                        if (installPhase.compare_exchange_strong(
-                                expectedIdle, static_cast<int>(InstallPhase::Running),
-                                std::memory_order_acq_rel)) {
-                            if (installThread.joinable()) {
-                                installThread.join();
-                            }
-                            {
-                                std::lock_guard<std::mutex> lk(installMsgMutex);
-                                installResultMsg = view.uiSpanish
-                                    ? "Error inesperado durante la instalacion."
-                                    : "Unexpected error during installation.";
-                                installResultOk = false;
-                            }
+                        if (view.installPendingRestart) {
                             view.settingsNotice = view.uiSpanish
-                                ? "Instalando daemon + plugin via GoldHEN FTP..."
-                                : "Installing daemon + plugin via GoldHEN FTP...";
-                            const bool esCopy = view.uiSpanish;
-                            const bool started = installThread.start([&, esCopy]() {
-                                struct PhaseGuard {
-                                    std::atomic<int>& phase;
-                                    ~PhaseGuard() noexcept {
-                                        phase.store(static_cast<int>(InstallPhase::Finished), std::memory_order_release);
-                                    }
-                                } guard{installPhase};
-                                std::string instMsg;
-                                const bool ok = installBundledDaemonViaGoldHenFtp(instMsg, esCopy);
-                                if (ok) {
-                                    instMsg = esCopy
-                                        ? "Daemon + PRX actualizados — reinicia la PS4 para aplicar."
-                                        : "Daemon + PRX updated — restart PS4 to apply.";
+                                ? "Ya actualizado — reinicia la PS4 para aplicar el nuevo daemon."
+                                : "Already updated — restart your PS4 to apply the new daemon.";
+                        } else if (view.daemonNewer && !view.confirmDowngradeArmed) {
+                            view.confirmDowngradeArmed = true;
+                            view.settingsNotice = view.uiSpanish
+                                ? "AVISO: El daemon instalado es MAS NUEVO. Pulsa [X] otra vez para bajar de version."
+                                : "WARNING: Installed daemon is NEWER. Press [X] again to confirm downgrade.";
+                        } else {
+                            int expectedIdle = static_cast<int>(InstallPhase::Idle);
+                            if (installPhase.compare_exchange_strong(
+                                    expectedIdle, static_cast<int>(InstallPhase::Running),
+                                    std::memory_order_acq_rel)) {
+                                view.confirmDowngradeArmed = false;
+                                cancelInstall.store(false, std::memory_order_release);
+                                if (installThread.joinable()) {
+                                    installThread.join();
                                 }
-                                std::lock_guard<std::mutex> lk(installMsgMutex);
-                                installResultMsg = instMsg;
-                                installResultOk = ok;
-                            }, 256u * 1024u);
-                            if (!started) {
-                                installPhase.store(static_cast<int>(InstallPhase::Idle), std::memory_order_release);
+                                {
+                                    std::lock_guard<std::mutex> lk(installMsgMutex);
+                                    installResultMsg = view.uiSpanish
+                                        ? "Error inesperado durante la instalacion."
+                                        : "Unexpected error during installation.";
+                                    installResultOk = false;
+                                }
                                 view.settingsNotice = view.uiSpanish
-                                    ? "No se pudo iniciar el hilo del instalador."
-                                    : "Failed to start installer thread.";
+                                    ? "Instalando daemon via GoldHEN FTP..."
+                                    : "Installing daemon via GoldHEN FTP...";
+                                const bool esCopy = view.uiSpanish;
+                                const bool started = installThread.start([&, esCopy]() {
+                                    struct PhaseGuard {
+                                        std::atomic<int>& phase;
+                                        ~PhaseGuard() noexcept {
+                                            phase.store(static_cast<int>(InstallPhase::Finished), std::memory_order_release);
+                                        }
+                                    } guard{installPhase};
+                                    std::string instMsg;
+                                    const bool ok = installBundledDaemonViaGoldHenFtp(instMsg, esCopy, &cancelInstall);
+                                    std::lock_guard<std::mutex> lk(installMsgMutex);
+                                    installResultMsg = instMsg;
+                                    installResultOk = ok;
+                                }, 256u * 1024u);
+                                if (!started) {
+                                    installPhase.store(static_cast<int>(InstallPhase::Idle), std::memory_order_release);
+                                    view.settingsNotice = view.uiSpanish
+                                        ? "No se pudo iniciar el hilo del instalador."
+                                        : "Failed to start installer thread.";
+                                }
                             }
                         }
                     } else if (view.selectedSettingIdx == 9 && pad.justPressed(PadButton::Cross)) {
@@ -805,7 +846,6 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         localCfg.uiTheme = view.uiTheme;
                         localCfg.autoOpenStage = view.autoOpenStage;
                         localCfg.notificationsEnabled = view.notificationsEnabled;
-                        localCfg.audio.outputPort = view.audioOutputPort;
                         localCfg.stream.quality = view.streamQuality;
                         localCfg.audio.startMuted = view.startMuted;
 
@@ -1102,6 +1142,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
     audioClient.setActive(false, nullptr);
     fgAudio.shutdown();
     remoteAuth.stop();
+    cancelInstall.store(true, std::memory_order_release);
     if (installThread.joinable()) {
         installThread.join();
     }

@@ -101,7 +101,10 @@ void IpcClient::update(uint64_t nowMs) {
             continue;
         }
         try {
-            rxEvents_.push_back(nlohmann::json::parse(line));
+            nlohmann::json parsed = nlohmann::json::parse(line);
+            if (parsed.is_object() && parsed.contains("event") && parsed["event"].is_string()) {
+                rxEvents_.push_back(std::move(parsed));
+            }
         } catch (...) {
         }
     }

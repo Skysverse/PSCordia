@@ -308,6 +308,7 @@ static uint32_t g_active_gen = 0;
 static PscPthread g_thread = NULL;
 
 static PscNotifReq g_notif;
+static PscNotifReq g_active_notif;
 static PscAppInfo g_app_info;
 static uint8_t g_port_state[64] __attribute__((aligned(8)));
 static int16_t g_rx_buf[PSC_MAX_RX_FRAMES * 2u];
@@ -362,19 +363,29 @@ static void psc_sleep_interruptible_ms(uint32_t total_ms) {
     }
 }
 
-static void psc_send_notification(const char* msg) {
-    psc_zero(&g_notif, sizeof(g_notif));
-    g_notif.type = 0;
-    g_notif.target_id = -1;
-    g_notif.use_icon = 1;
-    for (size_t i = 0; msg[i] && i + 1u < sizeof(g_notif.message); ++i) {
-        g_notif.message[i] = msg[i];
+static void psc_send_notification_buf(PscNotifReq* req, const char* msg) {
+    psc_zero(req, sizeof(*req));
+    req->type = 0;
+    req->target_id = -1;
+    req->use_icon = 1;
+    for (size_t i = 0; msg[i] && i + 1u < sizeof(req->message); ++i) {
+        req->message[i] = msg[i];
     }
     const char* icon = "cxml://psnotification/tex_icon_system";
-    for (size_t i = 0; icon[i] && i + 1u < sizeof(g_notif.icon_uri); ++i) {
-        g_notif.icon_uri[i] = icon[i];
+    for (size_t i = 0; icon[i] && i + 1u < sizeof(req->icon_uri); ++i) {
+        req->icon_uri[i] = icon[i];
     }
-    psc_send_notif(0, &g_notif, sizeof(g_notif), 0);
+    psc_send_notif(0, req, sizeof(*req), 0);
+}
+
+static void psc_send_notification(const char* msg) {
+    psc_send_notification_buf(&g_notif, msg);
+}
+
+static void* psc_notify_active_worker(void* arg) {
+    (void)arg;
+    psc_send_notification_buf(&g_active_notif, "PSCordia: Audio In-Game activo");
+    return NULL;
 }
 
 static int psc_is_transient_io_err(int32_t err) {
@@ -593,6 +604,7 @@ static void* psc_audio_worker(void* arg) {
     int buf_idx = 0;
     uint32_t idle_seq = 0;
     int announced_active = 0;
+    PscPthread notif_th = NULL;
 
     while (!psc_should_stop()) {
         if (out_h < 0) {
@@ -663,12 +675,14 @@ static void* psc_audio_worker(void* arg) {
                     pcm_pending = 0;
                     total_played_frames += (uint32_t)real_frames;
                     session_ok = 1;
-                    if (!announced_active) {
-                        announced_active = 1;
-                        psc_send_notification("PSCordia: Audio In-Game activo");
-                    }
                     if (!psc_send_ack(fd, PSC_MAGIC_PSAF, total_played_frames)) {
                         break;
+                    }
+                    if (!announced_active) {
+                        announced_active = 1;
+                        if (notif_th == NULL) {
+                            (void)psc_thread_create(&notif_th, NULL, psc_notify_active_worker, NULL, "pscordia_ntf");
+                        }
                     }
                 } else if (!psc_send_ack(fd, PSC_MAGIC_PSAI, ++idle_seq)) {
                     break;
@@ -755,13 +769,15 @@ static void* psc_audio_worker(void* arg) {
                             buf_idx ^= 1;
                             total_played_frames += PSC_HW_GRAIN_FRAMES;
                             session_ok = 1;
-                            if (!announced_active) {
-                                announced_active = 1;
-                                psc_send_notification("PSCordia: Audio In-Game activo");
-                            }
                             if (!psc_send_ack(fd, PSC_MAGIC_PSAF, total_played_frames)) {
                                 send_failed = 1;
                                 break;
+                            }
+                            if (!announced_active) {
+                                announced_active = 1;
+                                if (notif_th == NULL) {
+                                    (void)psc_thread_create(&notif_th, NULL, psc_notify_active_worker, NULL, "pscordia_ntf");
+                                }
                             }
                         }
                         if (out_failed || send_failed) {
@@ -778,6 +794,10 @@ static void* psc_audio_worker(void* arg) {
 
         if (out_failed) {
             /* Return ownership to daemon immediately and reopen AudioOut (AUD-2). */
+            if (notif_th != NULL) {
+                psc_thread_join(notif_th, NULL);
+                notif_th = NULL;
+            }
             psc_aud_close(out_h);
             out_h = -1;
             announced_active = 0;
@@ -796,6 +816,10 @@ static void* psc_audio_worker(void* arg) {
         }
     }
 
+    if (notif_th != NULL) {
+        psc_thread_join(notif_th, NULL);
+        notif_th = NULL;
+    }
     if (out_h >= 0) {
         psc_aud_close(out_h);
     }

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace pscordia {
 
@@ -22,11 +23,13 @@ public:
 
     bool start(int32_t userId, bool manageAudio = true, bool isEmbedded = false);
     void stop();
-    bool isRunning() const { return running_.load(std::memory_order_relaxed); }
+    bool isRunning() const { return running_.load(std::memory_order_acquire); }
 
 private:
     void runLoop();
 
+    std::mutex lifecycleMutex_;
+    std::atomic<bool> stopRequested_{false};
     std::atomic<bool> running_{false};
     int32_t userId_ = 0;
     bool manageAudio_ = true;

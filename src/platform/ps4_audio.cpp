@@ -21,6 +21,10 @@ namespace pscordia {
 
 namespace {
 
+constexpr int32_t kSystemUserId = 0xFF;
+constexpr uint32_t kMixToMainAttr = 0x00020000u;
+constexpr uint32_t kPortFullErr = 0x80260005u;
+
 uint64_t nowAudioUs() {
 #ifdef __PS4__
     struct timespec ts {};
@@ -33,6 +37,10 @@ uint64_t nowAudioUs() {
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
+
+#ifndef __PS4__
+std::atomic<const Ps4Audio::HostAudioMockOps*> gHostMockOps{nullptr};
+#endif
 
 #ifdef __PS4__
 struct DynamicAudioApi {
@@ -64,9 +72,7 @@ struct DynamicAudioApi {
     bool loadedIn = false;
 
 #if defined(PSCORDIA_STATIC_ORBIS_AUDIO) && (PSCORDIA_STATIC_ORBIS_AUDIO == 1)
-    static int32_t staticOutInit() {
-        return sceAudioOutInit();
-    }
+    static int32_t staticOutInit() { return sceAudioOutInit(); }
     static int32_t staticOutOpen(int32_t userId, int32_t portType, int32_t index, uint32_t len, uint32_t freq, uint32_t param) {
         return sceAudioOutOpen(userId, portType, index, len, freq, param);
     }
@@ -82,9 +88,7 @@ struct DynamicAudioApi {
     static int32_t staticOutGetPortState(int32_t handle, void* ptr) {
         return sceAudioOutGetPortState(handle, ptr);
     }
-    static int32_t staticInInit() {
-        return sceAudioInInit();
-    }
+    static int32_t staticInInit() { return sceAudioInInit(); }
     static int32_t staticInOpen(int32_t userId, uint32_t type, uint32_t index, uint32_t len, uint32_t freq, uint32_t param) {
         return sceAudioInOpen(userId, type, index, len, freq, param);
     }
@@ -199,6 +203,12 @@ DynamicAudioApi gAudioApi;
 
 }  // namespace
 
+#ifndef __PS4__
+void Ps4Audio::setHostAudioMockOps(const HostAudioMockOps* ops) {
+    gHostMockOps.store(ops, std::memory_order_release);
+}
+#endif
+
 Ps4Audio::Ps4Audio()
     : micRing_(std::make_unique<SpscRingBuffer<int16_t, 16384>>()),
       playbackRing_(std::make_unique<SpscRingBuffer<int16_t, 32768>>()),
@@ -208,20 +218,237 @@ Ps4Audio::~Ps4Audio() {
     shutdown();
 }
 
+bool Ps4Audio::hasHwAudio() const {
 #ifdef __PS4__
-bool Ps4Audio::openOutputPortForRole(bool allowUnroutedFallback, bool interruptible) {
-    if (!gAudioApi.outOpen) {
+    return true;
+#else
+    return activeMockOps_ != nullptr;
+#endif
+}
+
+bool Ps4Audio::hasHwOutOpen() const {
+#ifdef __PS4__
+    return gAudioApi.outOpen != nullptr;
+#else
+    return activeMockOps_ && activeMockOps_->outOpen != nullptr;
+#endif
+}
+
+bool Ps4Audio::hasHwOutClose() const {
+#ifdef __PS4__
+    return gAudioApi.outClose != nullptr;
+#else
+    return activeMockOps_ && activeMockOps_->outClose != nullptr;
+#endif
+}
+
+bool Ps4Audio::hasHwOutOutput() const {
+#ifdef __PS4__
+    return gAudioApi.outOutput != nullptr;
+#else
+    return activeMockOps_ && activeMockOps_->outOutput != nullptr;
+#endif
+}
+
+bool Ps4Audio::hasHwOutGetPortState() const {
+#ifdef __PS4__
+    return gAudioApi.outGetPortState != nullptr;
+#else
+    return activeMockOps_ && activeMockOps_->outGetPortState != nullptr;
+#endif
+}
+
+bool Ps4Audio::hasHwInInput() const {
+#ifdef __PS4__
+    return gAudioApi.inInput != nullptr;
+#else
+    return activeMockOps_ && activeMockOps_->inInput != nullptr;
+#endif
+}
+
+int32_t Ps4Audio::hwOutOpen(int32_t userId, int32_t portType, int32_t index, uint32_t len, uint32_t freq, uint32_t param) {
+#ifdef __PS4__
+    return gAudioApi.outOpen ? gAudioApi.outOpen(userId, portType, index, len, freq, param) : -1;
+#else
+    return (activeMockOps_ && activeMockOps_->outOpen)
+        ? activeMockOps_->outOpen(userId, portType, index, len, freq, param) : -1;
+#endif
+}
+
+int32_t Ps4Audio::hwOutSetVolume(int32_t handle, int32_t flag, int32_t* vols) {
+#ifdef __PS4__
+    return gAudioApi.outSetVolume ? gAudioApi.outSetVolume(handle, flag, vols) : 0;
+#else
+    return (activeMockOps_ && activeMockOps_->outSetVolume)
+        ? activeMockOps_->outSetVolume(handle, flag, vols) : 0;
+#endif
+}
+
+int32_t Ps4Audio::hwOutGetPortState(int32_t handle, void* state) {
+#ifdef __PS4__
+    return gAudioApi.outGetPortState ? gAudioApi.outGetPortState(handle, state) : -1;
+#else
+    return (activeMockOps_ && activeMockOps_->outGetPortState)
+        ? activeMockOps_->outGetPortState(handle, state) : -1;
+#endif
+}
+
+int32_t Ps4Audio::hwOutOutput(int32_t handle, const void* ptr) {
+#ifdef __PS4__
+    return gAudioApi.outOutput ? gAudioApi.outOutput(handle, ptr) : -1;
+#else
+    return (activeMockOps_ && activeMockOps_->outOutput)
+        ? activeMockOps_->outOutput(handle, ptr) : -1;
+#endif
+}
+
+int32_t Ps4Audio::hwOutClose(int32_t handle) {
+#ifdef __PS4__
+    return gAudioApi.outClose ? gAudioApi.outClose(handle) : 0;
+#else
+    return (activeMockOps_ && activeMockOps_->outClose)
+        ? activeMockOps_->outClose(handle) : 0;
+#endif
+}
+
+int32_t Ps4Audio::hwInInput(int32_t handle, void* ptr) {
+#ifdef __PS4__
+    return gAudioApi.inInput ? gAudioApi.inInput(handle, ptr) : -1;
+#else
+    return (activeMockOps_ && activeMockOps_->inInput)
+        ? activeMockOps_->inInput(handle, ptr) : -1;
+#endif
+}
+
+int32_t Ps4Audio::hwInClose(int32_t handle) {
+#ifdef __PS4__
+    return gAudioApi.inClose ? gAudioApi.inClose(handle) : 0;
+#else
+    return (activeMockOps_ && activeMockOps_->inClose)
+        ? activeMockOps_->inClose(handle) : 0;
+#endif
+}
+
+bool Ps4Audio::tryOpenSingleCandidate(int32_t targetUserId,
+                                      int32_t portType,
+                                      bool allowUnrouted,
+                                      bool& outSawPortFull) {
+    outSawPortFull = false;
+    if (!hasHwOutOpen()) {
         return false;
     }
-    constexpr int32_t kSystemUserId = 0xFF;
-    auto preferredUserForPort = [&](int32_t portType) -> int32_t {
-        if (portType == static_cast<int32_t>(AudioOutPortPreference::Main) ||
-            portType == static_cast<int32_t>(AudioOutPortPreference::Bgm) ||
-            portType == static_cast<int32_t>(AudioOutPortPreference::Aux)) {
-            return kSystemUserId;
+    // Hard role invariant (AUD-1): foreground UI / embedded mode NEVER opens singleton BGM (1).
+    if (!isBackgroundDaemon_ && portType == static_cast<int32_t>(AudioOutPortPreference::Bgm)) {
+        return false;
+    }
+
+    const std::array<uint32_t, 2> grainLengths =
+        (portType == static_cast<int32_t>(AudioOutPortPreference::Voice))
+            ? std::array<uint32_t, 2>{ 512u, 256u }
+            : std::array<uint32_t, 2>{ 256u, 512u };
+
+    int32_t h = -1;
+    uint32_t chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
+    uint32_t chosenGrain = kHwGrainSamples;
+
+    for (uint32_t grainLen : grainLengths) {
+        int32_t rc = -1;
+        if (portType == static_cast<int32_t>(AudioOutPortPreference::Personal)) {
+            chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO | kMixToMainAttr;
+            rc = hwOutOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
+            if (rc < 0) {
+                outSawPortFull |= (static_cast<uint32_t>(rc) == kPortFullErr);
+                chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
+                rc = hwOutOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
+            }
+        } else {
+            chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
+            rc = hwOutOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
         }
-        return userId_;
-    };
+        if (rc >= 0) {
+            h = rc;
+            chosenGrain = grainLen;
+            break;
+        }
+        outSawPortFull |= (static_cast<uint32_t>(rc) == kPortFullErr);
+        char ebuf[128];
+        std::snprintf(ebuf, sizeof(ebuf),
+                      "sceAudioOutOpen(u=0x%X port=%d g=%u) failed: 0x%08X",
+                      static_cast<unsigned>(targetUserId), portType,
+                      static_cast<unsigned>(grainLen), static_cast<unsigned>(rc));
+        PSC_LOG_WARN("AUD", ebuf);
+    }
+
+    if (h < 0) {
+        return false;
+    }
+
+    int32_t volRc = 0;
+    {
+        int32_t vols[8] = { 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768 };
+        volRc = hwOutSetVolume(h, 0x3, vols);
+    }
+
+    uint16_t stateOutput = 0;
+    uint8_t stateCh = 0;
+    int16_t stateVol = 0;
+    int32_t stateRc = -1;
+    if (hasHwOutGetPortState()) {
+        alignas(8) uint8_t rawSt[64] {};
+        stateRc = hwOutGetPortState(h, rawSt);
+        if (stateRc >= 0) {
+            std::memcpy(&stateOutput, rawSt + 0, sizeof(stateOutput));
+            std::memcpy(&stateCh, rawSt + 2, sizeof(stateCh));
+            std::memcpy(&stateVol, rawSt + 4, sizeof(stateVol));
+        }
+    }
+
+    const bool isHeadsetPort =
+        (portType == static_cast<int32_t>(AudioOutPortPreference::Voice) ||
+         portType == static_cast<int32_t>(AudioOutPortPreference::Personal));
+    const bool confirmedUnrouted = isHeadsetPort && stateRc >= 0 && stateOutput == 0;
+    if (confirmedUnrouted && !allowUnrouted) {
+        char buf[160];
+        std::snprintf(
+            buf, sizeof(buf),
+            "AudioOut port=%d user=0x%X opened unrouted (stateOut=0); closing to try fallback",
+            portType, static_cast<unsigned>(targetUserId));
+        PSC_LOG_WARN("AUD", buf);
+        if (hasHwOutClose()) {
+            hwOutClose(h);
+        }
+        return false;
+    }
+
+    outHandle_ = h;
+    outGrainSamples_ = static_cast<int>(chosenGrain);
+    activePortType_.store(portType, std::memory_order_relaxed);
+    activeUserId_.store(targetUserId, std::memory_order_relaxed);
+    lastVolRc_.store(volRc, std::memory_order_relaxed);
+    lastStateOutput_.store(stateOutput, std::memory_order_relaxed);
+    lastStateChannels_.store(stateCh, std::memory_order_relaxed);
+    lastStateVolume_.store(stateVol, std::memory_order_relaxed);
+    outRouted_.store(!confirmedUnrouted, std::memory_order_release);
+    spkOpen_.store(true, std::memory_order_release);
+
+    char buf[260];
+    std::snprintf(
+        buf, sizeof(buf),
+        "libSceAudioOut opened (reqPort=%d port=%d grain=%u h=0x%08X u=0x%X param=0x%X volRc=0x%X stOut=0x%X ch=%u stVol=%d routed=%d bg=%d)",
+        requestedPortType_.load(std::memory_order_relaxed),
+        portType, static_cast<unsigned>(chosenGrain), static_cast<unsigned>(outHandle_),
+        static_cast<unsigned>(targetUserId), static_cast<unsigned>(chosenParam),
+        static_cast<unsigned>(volRc), static_cast<unsigned>(stateOutput),
+        static_cast<unsigned>(stateCh), static_cast<int>(stateVol),
+        confirmedUnrouted ? 0 : 1, isBackgroundDaemon_ ? 1 : 0);
+    PSC_LOG_INFO("AUD", buf);
+    return true;
+}
+
+bool Ps4Audio::openOutputPortForRole(bool allowUnroutedFallback, bool interruptible) {
+    if (!hasHwOutOpen()) {
+        return false;
+    }
 
     auto sleepInterruptibleMs = [&](int totalMs) {
         for (int done = 0; done < totalMs; done += 15) {
@@ -233,126 +460,22 @@ bool Ps4Audio::openOutputPortForRole(bool allowUnroutedFallback, bool interrupti
         }
     };
 
-    auto tryOpenAudioPort = [&](int32_t targetUserId, int32_t portType, bool allowUnrouted) -> bool {
-        // Hard role invariant (AUD-1): foreground UI / embedded mode NEVER opens singleton BGM (1).
-        if (!isBackgroundDaemon_ && portType == static_cast<int32_t>(AudioOutPortPreference::Bgm)) {
-            return false;
-        }
-        constexpr uint32_t kMixToMainAttr = 0x00020000u;
-        constexpr uint32_t kPortFullErr = 0x80260005u;
-        const std::array<uint32_t, 2> grainLengths =
-            (portType == static_cast<int32_t>(AudioOutPortPreference::Voice))
-                ? std::array<uint32_t, 2>{ 512u, 256u }
-                : std::array<uint32_t, 2>{ 256u, 512u };
-
-        int32_t h = -1;
-        uint32_t chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
-        uint32_t chosenGrain = kHwGrainSamples;
-
-        // Accumulate PORT_FULL across both grain sizes in each round (AUD-2).
+    auto tryOpenWithBgmRetry = [&](int32_t targetUserId, int32_t portType, bool allowUnrouted) -> bool {
         const unsigned maxRounds = (portType == static_cast<int32_t>(AudioOutPortPreference::Bgm)) ? 4u : 1u;
         for (unsigned round = 0; round < maxRounds; ++round) {
             if (interruptible && !running_.load(std::memory_order_acquire)) {
                 return false;
             }
             bool sawFull = false;
-            for (uint32_t grainLen : grainLengths) {
-                int32_t rc = -1;
-                if (portType == static_cast<int32_t>(AudioOutPortPreference::Personal)) {
-                    chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO | kMixToMainAttr;
-                    rc = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
-                    if (rc < 0) {
-                        sawFull |= (static_cast<uint32_t>(rc) == kPortFullErr);
-                        chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
-                        rc = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
-                    }
-                } else {
-                    chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
-                    rc = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
-                }
-                if (rc >= 0) {
-                    h = rc;
-                    chosenGrain = grainLen;
-                    break;
-                }
-                sawFull |= (static_cast<uint32_t>(rc) == kPortFullErr);
-                char ebuf[128];
-                std::snprintf(ebuf, sizeof(ebuf),
-                              "sceAudioOutOpen(u=0x%X port=%d g=%u r=%u) failed: 0x%08X",
-                              static_cast<unsigned>(targetUserId), portType,
-                              static_cast<unsigned>(grainLen), round, static_cast<unsigned>(rc));
-                PSC_LOG_WARN("AUD", ebuf);
+            if (tryOpenSingleCandidate(targetUserId, portType, allowUnrouted, sawFull)) {
+                return true;
             }
-            if (h >= 0 || !sawFull || round + 1u >= maxRounds) {
+            if (!sawFull || round + 1u >= maxRounds) {
                 break;
             }
             sleepInterruptibleMs(60);
         }
-
-        if (h < 0) {
-            return false;
-        }
-
-        int32_t volRc = 0;
-        if (gAudioApi.outSetVolume) {
-            int32_t vols[8] = { 32768, 32768, 32768, 32768, 32768, 32768, 32768, 32768 };
-            volRc = gAudioApi.outSetVolume(h, 0x3, vols);
-        }
-
-        uint16_t stateOutput = 0;
-        uint8_t stateCh = 0;
-        int16_t stateVol = 0;
-        int32_t stateRc = -1;
-        if (gAudioApi.outGetPortState) {
-            alignas(8) uint8_t rawSt[64] {};
-            stateRc = gAudioApi.outGetPortState(h, rawSt);
-            if (stateRc >= 0) {
-                std::memcpy(&stateOutput, rawSt + 0, sizeof(stateOutput));
-                std::memcpy(&stateCh, rawSt + 2, sizeof(stateCh));
-                std::memcpy(&stateVol, rawSt + 4, sizeof(stateVol));
-            }
-        }
-
-        const bool isHeadsetPort =
-            (portType == static_cast<int32_t>(AudioOutPortPreference::Voice) ||
-             portType == static_cast<int32_t>(AudioOutPortPreference::Personal));
-        const bool confirmedUnrouted = isHeadsetPort && stateRc >= 0 && stateOutput == 0;
-        if (confirmedUnrouted && !allowUnrouted) {
-            char buf[160];
-            std::snprintf(
-                buf, sizeof(buf),
-                "AudioOut port=%d user=0x%X opened unrouted (stateOut=0); closing to try fallback",
-                portType, static_cast<unsigned>(targetUserId));
-            PSC_LOG_WARN("AUD", buf);
-            if (gAudioApi.outClose) {
-                gAudioApi.outClose(h);
-            }
-            return false;
-        }
-
-        outHandle_ = h;
-        outGrainSamples_ = static_cast<int>(chosenGrain);
-        activePortType_.store(portType, std::memory_order_relaxed);
-        activeUserId_.store(targetUserId, std::memory_order_relaxed);
-        lastVolRc_.store(volRc, std::memory_order_relaxed);
-        lastStateOutput_.store(stateOutput, std::memory_order_relaxed);
-        lastStateChannels_.store(stateCh, std::memory_order_relaxed);
-        lastStateVolume_.store(stateVol, std::memory_order_relaxed);
-        outRouted_.store(!confirmedUnrouted, std::memory_order_release);
-        spkOpen_.store(true, std::memory_order_release);
-
-        char buf[260];
-        std::snprintf(
-            buf, sizeof(buf),
-            "libSceAudioOut opened (reqPort=%d port=%d grain=%u h=0x%08X u=0x%X param=0x%X volRc=0x%X stOut=0x%X ch=%u stVol=%d routed=%d bg=%d)",
-            requestedPortType_.load(std::memory_order_relaxed),
-            portType, static_cast<unsigned>(chosenGrain), static_cast<unsigned>(outHandle_),
-            static_cast<unsigned>(targetUserId), static_cast<unsigned>(chosenParam),
-            static_cast<unsigned>(volRc), static_cast<unsigned>(stateOutput),
-            static_cast<unsigned>(stateCh), static_cast<int>(stateVol),
-            confirmedUnrouted ? 0 : 1, isBackgroundDaemon_ ? 1 : 0);
-        PSC_LOG_INFO("AUD", buf);
-        return true;
+        return false;
     };
 
     struct PortCandidate {
@@ -375,27 +498,27 @@ bool Ps4Audio::openOutputPortForRole(bool allowUnroutedFallback, bool interrupti
 
     if (isBackgroundDaemon_) {
         for (const auto& cand : bgCandidates) {
-            if (tryOpenAudioPort(cand.userId, cand.portType, false)) {
+            if (tryOpenWithBgmRetry(cand.userId, cand.portType, false)) {
                 return true;
             }
         }
         if (allowUnroutedFallback) {
-            return tryOpenAudioPort(preferredUserForPort(static_cast<int32_t>(AudioOutPortPreference::Main)),
-                                    static_cast<int32_t>(AudioOutPortPreference::Main), true);
+            bool ignoredFull = false;
+            return tryOpenSingleCandidate(kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Main), true, ignoredFull);
         }
     } else {
         for (const auto& cand : fgCandidates) {
-            if (tryOpenAudioPort(cand.userId, cand.portType, false)) {
+            if (tryOpenWithBgmRetry(cand.userId, cand.portType, false)) {
                 return true;
             }
         }
         if (allowUnroutedFallback) {
-            return tryOpenAudioPort(userId_, static_cast<int32_t>(AudioOutPortPreference::Voice), true);
+            bool ignoredFull = false;
+            return tryOpenSingleCandidate(userId_, static_cast<int32_t>(AudioOutPortPreference::Voice), true, ignoredFull);
         }
     }
     return false;
 }
-#endif
 
 bool Ps4Audio::init(int32_t userId,
                     const AudioConfig& cfg,
@@ -406,6 +529,9 @@ bool Ps4Audio::init(int32_t userId,
     }
 
     std::unique_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
+#ifndef __PS4__
+    activeMockOps_ = gHostMockOps.load(std::memory_order_acquire);
+#endif
     userId_ = userId;
     isBackgroundDaemon_ = isBackgroundDaemon;
     micCaptureEnabled_ = enableMicCapture;
@@ -419,9 +545,21 @@ bool Ps4Audio::init(int32_t userId,
     lastOutR_ = 0;
     outHealth_.store(OutputHealth::Pending, std::memory_order_release);
     outRouted_.store(false, std::memory_order_release);
+    captureThreadRunning_.store(false, std::memory_order_release);
     playbackLiveness_.store(0, std::memory_order_relaxed);
     playbackProgress_.store(0, std::memory_order_relaxed);
     playbackFramesPlayed_.store(0, std::memory_order_relaxed);
+    playbackDroppedFrames_.store(0, std::memory_order_relaxed);
+    capPreGainRms_.store(0.0f, std::memory_order_relaxed);
+    capLastRc_.store(0, std::memory_order_relaxed);
+    capFailStreak_.store(0, std::memory_order_relaxed);
+    capCalls_.store(0, std::memory_order_relaxed);
+    capSuccesses_.store(0, std::memory_order_relaxed);
+    capLastEnterUs_.store(0, std::memory_order_relaxed);
+    capLastReturnUs_.store(0, std::memory_order_relaxed);
+    capLastOkUs_.store(0, std::memory_order_relaxed);
+    capDroppedFrames_.store(0, std::memory_order_relaxed);
+    capSampleRate_.store(16000, std::memory_order_relaxed);
     const int32_t autoReqPort = isBackgroundDaemon
         ? static_cast<int32_t>(AudioOutPortPreference::Bgm)
         : static_cast<int32_t>(AudioOutPortPreference::Voice);
@@ -467,6 +605,7 @@ bool Ps4Audio::init(int32_t userId,
             inSampleRate_ = kSampleRate;
             inHandle_ = gAudioApi.inOpen(userId_, 1u /* GENERAL */, 0, kHwGrainSamples, kSampleRate, 0);
         }
+        capSampleRate_.store(inSampleRate_, std::memory_order_relaxed);
         if (inHandle_ >= 0) {
             micOpen_.store(true);
             char buf[96];
@@ -479,19 +618,53 @@ bool Ps4Audio::init(int32_t userId,
             PSC_LOG_WARN("AUD", buf);
         }
     }
+#else
+    if (activeMockOps_) {
+        if (activeMockOps_->outInit) {
+            (void)activeMockOps_->outInit();
+        }
+        if (activeMockOps_->outOpen) {
+            if (!openOutputPortForRole(true, false)) {
+                PSC_LOG_WARN("AUD", "All mock AudioOut open attempts failed");
+            }
+        }
+        if (enableMicCapture && activeMockOps_->inOpen) {
+            if (activeMockOps_->inInit) {
+                (void)activeMockOps_->inInit();
+            }
+            inSampleRate_ = 16000;
+            inHandle_ = activeMockOps_->inOpen(userId_, PS4_AUDIO_IN_PORT_TYPE_VOICE, 0, kHwGrainSamples, 16000, 0);
+            if (inHandle_ < 0) {
+                inSampleRate_ = kSampleRate;
+                inHandle_ = activeMockOps_->inOpen(userId_, 1u /* GENERAL */, 0, kHwGrainSamples, kSampleRate, 0);
+            }
+            capSampleRate_.store(inSampleRate_, std::memory_order_relaxed);
+            if (inHandle_ >= 0) {
+                micOpen_.store(true);
+            }
+        }
+    }
 #endif
 
-#ifdef __PS4__
-    // Stay Pending until the first real sceAudioOutOutput succeeds; Failed if no handle opened (A1).
-    outHealth_.store(outHandle_ >= 0 ? OutputHealth::Pending : OutputHealth::Failed, std::memory_order_release);
-#else
-    outRouted_.store(true, std::memory_order_release);
-    outHealth_.store(OutputHealth::Pending, std::memory_order_release);
-#endif
+    if (hasHwAudio()) {
+        // Stay Pending until the first aligned silence probe succeeds; Failed if no handle opened (AUD-3).
+        outHealth_.store(outHandle_ >= 0 ? OutputHealth::Pending : OutputHealth::Failed, std::memory_order_release);
+    } else {
+        outRouted_.store(true, std::memory_order_release);
+        outHealth_.store(OutputHealth::Pending, std::memory_order_release);
+    }
     running_.store(true, std::memory_order_release);
     bool capStarted = false;
     if (enableMicCapture) {
         capStarted = captureThread_.start([this]() { captureLoop(); }, 256u * 1024u);
+        if (!capStarted) {
+            if (inHandle_ >= 0) {
+                hwInClose(inHandle_);
+                inHandle_ = -1;
+            }
+            micOpen_.store(false, std::memory_order_relaxed);
+            PSC_LOG_WARN("AUD", "Capture thread failed to start; running in listen-only mode");
+        }
     }
     const bool pbStarted = playbackThread_.start([this]() { playbackLoop(); }, 256u * 1024u);
     if (!pbStarted) {
@@ -501,18 +674,17 @@ bool Ps4Audio::init(int32_t userId,
         if (capStarted && captureThread_.joinable()) {
             captureThread_.join();
         }
-#ifdef __PS4__
-        if (inHandle_ >= 0 && gAudioApi.inClose) {
-            gAudioApi.inClose(inHandle_);
+        if (inHandle_ >= 0) {
+            hwInClose(inHandle_);
             inHandle_ = -1;
         }
-        if (outHandle_ >= 0 && gAudioApi.outClose) {
-            gAudioApi.outClose(outHandle_);
+        if (outHandle_ >= 0) {
+            hwOutClose(outHandle_);
             outHandle_ = -1;
         }
-#endif
         micOpen_.store(false, std::memory_order_relaxed);
         spkOpen_.store(false, std::memory_order_relaxed);
+        outRouted_.store(false, std::memory_order_release);
         PSC_LOG_ERROR("AUD", "Playback thread failed to start; rolled back audio handles");
         return false;
     }
@@ -525,9 +697,16 @@ bool Ps4Audio::init(int32_t userId,
 
 void Ps4Audio::shutdown() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
+        if (captureThread_.joinable()) {
+            captureThread_.join();
+        }
+        if (playbackThread_.joinable()) {
+            playbackThread_.join();
+        }
         return;
     }
     outHealth_.store(OutputHealth::Pending, std::memory_order_release);
+    outRouted_.store(false, std::memory_order_release);
 
     if (captureThread_.joinable()) {
         captureThread_.join();
@@ -542,18 +721,20 @@ void Ps4Audio::shutdown() {
     playbackRing_->clear();
     streamPlaybackRing_->clear();
 
-#ifdef __PS4__
-    if (inHandle_ >= 0 && gAudioApi.inClose) {
-        gAudioApi.inClose(inHandle_);
+    if (inHandle_ >= 0) {
+        hwInClose(inHandle_);
         inHandle_ = -1;
     }
-    if (outHandle_ >= 0 && gAudioApi.outClose) {
-        gAudioApi.outClose(outHandle_);
+    if (outHandle_ >= 0) {
+        hwOutClose(outHandle_);
         outHandle_ = -1;
     }
-#endif
     micOpen_.store(false);
+    captureThreadRunning_.store(false, std::memory_order_release);
     spkOpen_.store(false);
+#ifndef __PS4__
+    activeMockOps_ = nullptr;
+#endif
 }
 
 bool Ps4Audio::readMicFrame48kMono(int16_t* dst960) {
@@ -564,16 +745,10 @@ bool Ps4Audio::readMicFrame48kMono(int16_t* dst960) {
     if (!running_.load(std::memory_order_relaxed)) {
         return false;
     }
-    constexpr size_t kMaxMicBacklog = static_cast<size_t>(kOpusFrameSamples) * 2u;
-    const size_t avail = micRing_->availableRead();
-    if (avail > kMaxMicBacklog) {
-        micRing_->discard(avail - static_cast<size_t>(kOpusFrameSamples));
-    }
     if (micRing_->availableRead() < static_cast<size_t>(kOpusFrameSamples)) {
         return false;
     }
-    micRing_->pop(dst960, kOpusFrameSamples);
-    return true;
+    return micRing_->pop(dst960, kOpusFrameSamples) == static_cast<size_t>(kOpusFrameSamples);
 }
 
 bool Ps4Audio::writePlaybackFrame48kStereo(const int16_t* src960Stereo) {
@@ -611,6 +786,11 @@ bool Ps4Audio::writeRawStereoSamples(const int16_t* srcStereo, size_t stereoSamp
     return playbackRing_->push(srcStereo, stereoSampleCount) == stereoSampleCount;
 }
 
+void Ps4Audio::clearPlaybackRing() {
+    std::unique_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
+    playbackRing_->clear();
+}
+
 void Ps4Audio::setExternalPlaybackSink(ExternalPlaybackSink sink) {
     std::lock_guard<std::mutex> lock(sinkMutex_);
     externalSink_ = std::move(sink);
@@ -633,6 +813,32 @@ std::string Ps4Audio::diagnosticStatus() const {
     return diagSnapshot_;
 }
 
+Ps4Audio::CaptureDiag Ps4Audio::captureDiag() const {
+    CaptureDiag d;
+    const uint64_t nowUs = nowAudioUs();
+    d.micOpen = micOpen_.load(std::memory_order_relaxed);
+    d.captureThreadRunning = captureThreadRunning_.load(std::memory_order_acquire);
+    d.lastRc = capLastRc_.load(std::memory_order_relaxed);
+    d.failStreak = capFailStreak_.load(std::memory_order_relaxed);
+    d.calls = capCalls_.load(std::memory_order_relaxed);
+    d.successes = capSuccesses_.load(std::memory_order_relaxed);
+    d.lastEnterUs = capLastEnterUs_.load(std::memory_order_relaxed);
+    d.lastReturnUs = capLastReturnUs_.load(std::memory_order_relaxed);
+    d.lastOkUs = capLastOkUs_.load(std::memory_order_relaxed);
+    d.droppedFrames = capDroppedFrames_.load(std::memory_order_relaxed);
+    d.preGainRms = capPreGainRms_.load(std::memory_order_relaxed);
+    d.postGainRms = micRms_.load(std::memory_order_relaxed);
+    d.sampleRate = capSampleRate_.load(std::memory_order_relaxed);
+    d.blockedInCall = (d.lastEnterUs > d.lastReturnUs &&
+                       nowUs >= d.lastEnterUs &&
+                       (nowUs - d.lastEnterUs) > 500000ULL);
+    d.stale = d.captureThreadRunning &&
+              (d.failStreak > 0u ||
+               (d.lastOkUs == 0u && d.calls > 0u) ||
+               (d.lastOkUs > 0u && nowUs >= d.lastOkUs && (nowUs - d.lastOkUs) > 500000ULL));
+    return d;
+}
+
 void Ps4Audio::setMuted(bool muted) {
     muted_.store(muted, std::memory_order_relaxed);
     if (muted) {
@@ -641,24 +847,57 @@ void Ps4Audio::setMuted(bool muted) {
 }
 
 void Ps4Audio::captureLoop() {
+    struct RunFlagGuard {
+        std::atomic<bool>& flag;
+        explicit RunFlagGuard(std::atomic<bool>& f) : flag(f) {
+            flag.store(true, std::memory_order_release);
+        }
+        ~RunFlagGuard() noexcept {
+            flag.store(false, std::memory_order_release);
+        }
+    } runGuard(captureThreadRunning_);
+
     int16_t grain[kHwGrainSamples] {};
 
     while (running_.load(std::memory_order_relaxed)) {
-#ifdef __PS4__
-        if (inHandle_ >= 0 && gAudioApi.inInput) {
-            const int32_t rc = gAudioApi.inInput(inHandle_, grain);
-            if (rc < 0) {
+        if (hasHwAudio()) {
+            if (inHandle_ >= 0 && hasHwInInput()) {
+                const uint64_t enterUs = nowAudioUs();
+                capLastEnterUs_.store(enterUs, std::memory_order_relaxed);
+                const int32_t rc = hwInInput(inHandle_, grain);
+                const uint64_t retUs = nowAudioUs();
+                capLastReturnUs_.store(retUs, std::memory_order_relaxed);
+                capLastRc_.store(rc, std::memory_order_relaxed);
+                capCalls_.fetch_add(1, std::memory_order_relaxed);
+                if (rc < 0) {
+                    capFailStreak_.fetch_add(1, std::memory_order_relaxed);
+                    micRms_.store(0.0f, std::memory_order_relaxed);
+                    capPreGainRms_.store(0.0f, std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    continue;
+                }
+                capFailStreak_.store(0, std::memory_order_relaxed);
+                capLastOkUs_.store(retUs, std::memory_order_relaxed);
+                capSuccesses_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                std::memset(grain, 0, sizeof(grain));
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                continue;
             }
         } else {
             std::memset(grain, 0, sizeof(grain));
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-#else
-        std::memset(grain, 0, sizeof(grain));
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-#endif
+
+        // Compute pre-gain/pre-mute RMS for FW 13.50/14.02 TX diagnostics.
+        {
+            double preSumSq = 0.0;
+            for (int i = 0; i < kHwGrainSamples; ++i) {
+                const double norm = static_cast<double>(grain[i]) / 32768.0;
+                preSumSq += norm * norm;
+            }
+            const float preRms = static_cast<float>(std::sqrt(preSumSq / static_cast<double>(kHwGrainSamples)));
+            capPreGainRms_.store(preRms, std::memory_order_relaxed);
+        }
 
         if (muted_.load(std::memory_order_relaxed)) {
             std::memset(grain, 0, sizeof(grain));
@@ -693,10 +932,85 @@ void Ps4Audio::captureLoop() {
                 prev = cur;
             }
             prevMicSample_ = grain[kHwGrainSamples - 1];
-            micRing_->push(up48k, static_cast<size_t>(kHwGrainSamples) * 3u);
+            constexpr size_t expected = static_cast<size_t>(kHwGrainSamples) * 3u;
+            const size_t pushed = micRing_->push(up48k, expected);
+            if (pushed < expected) {
+                capDroppedFrames_.fetch_add(expected - pushed, std::memory_order_relaxed);
+            }
         } else {
-            micRing_->push(grain, kHwGrainSamples);
+            constexpr size_t expected = static_cast<size_t>(kHwGrainSamples);
+            const size_t pushed = micRing_->push(grain, expected);
+            if (pushed < expected) {
+                capDroppedFrames_.fetch_add(expected - pushed, std::memory_order_relaxed);
+            }
         }
+    }
+}
+
+bool Ps4Audio::tryRecoverOutputNonBlocking(uint32_t& bgmRecoveryRound, bool& outLogNextHwResume) {
+    // Non-blocking scheduled recovery (AUD-3 / AUD-4): zero sleeps so externalSink_ keeps pumping.
+    if (!hasHwOutOpen()) {
+        return false;
+    }
+    if (isBackgroundDaemon_) {
+        if (bgmRecoveryRound < 4u) {
+            bool sawFull = false;
+            if (tryOpenSingleCandidate(kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm), false, sawFull)) {
+                bgmRecoveryRound = 0;
+                outLogNextHwResume = true;
+                return true;
+            }
+            if (sawFull && bgmRecoveryRound + 1u < 4u) {
+                ++bgmRecoveryRound;
+                return false;  // Caller schedules next round 60 ms later without sleeping.
+            }
+            bgmRecoveryRound = 4u;
+        }
+        // Single non-BGM fallback pass (never re-tries BGM in the same cycle).
+        struct Cand { int32_t uid; int32_t port; };
+        const std::array<Cand, 4> nonBgm {{
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Main) },
+            { userId_, static_cast<int32_t>(AudioOutPortPreference::Voice) },
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Aux) },
+            { userId_, static_cast<int32_t>(AudioOutPortPreference::Personal) }
+        }};
+        for (const auto& c : nonBgm) {
+            bool ignoredFull = false;
+            if (tryOpenSingleCandidate(c.uid, c.port, false, ignoredFull)) {
+                bgmRecoveryRound = 0;
+                outLogNextHwResume = true;
+                return true;
+            }
+        }
+        bool ignoredFull = false;
+        if (tryOpenSingleCandidate(kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Main), true, ignoredFull)) {
+            bgmRecoveryRound = 0;
+            outLogNextHwResume = true;
+            return true;
+        }
+        bgmRecoveryRound = 0;
+        return false;
+    } else {
+        struct Cand { int32_t uid; int32_t port; };
+        const std::array<Cand, 4> fgCandidates {{
+            { userId_, static_cast<int32_t>(AudioOutPortPreference::Voice) },
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Main) },
+            { userId_, static_cast<int32_t>(AudioOutPortPreference::Personal) },
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Aux) }
+        }};
+        for (const auto& c : fgCandidates) {
+            bool ignoredFull = false;
+            if (tryOpenSingleCandidate(c.uid, c.port, false, ignoredFull)) {
+                outLogNextHwResume = true;
+                return true;
+            }
+        }
+        bool ignoredFull = false;
+        if (tryOpenSingleCandidate(userId_, static_cast<int32_t>(AudioOutPortPreference::Voice), true, ignoredFull)) {
+            outLogNextHwResume = true;
+            return true;
+        }
+        return false;
     }
 }
 
@@ -719,9 +1033,11 @@ void Ps4Audio::playbackLoop() {
     bool prevUsedExternalSink = false;
     bool applyResumeFade = false;
     bool logNextHwResume = false;
+    bool needsHandleProbe = hasHwAudio() && (outHandle_ >= 0);
     uint64_t nextDiagUpdateUs = 0;
     uint64_t nextReopenUs = 0;
     uint32_t reopenBackoffMs = 500u;
+    uint32_t bgmRecoveryRound = 0;
 
     auto syncGrainFromHandle = [&]() {
         grainFrames = std::max(kHwGrainSamples, std::min(kMaxHwGrainSamples, outGrainSamples_));
@@ -731,61 +1047,92 @@ void Ps4Audio::playbackLoop() {
     };
 
     auto publishDiagSnapshot = [&](bool queryPortState) {
-#ifdef __PS4__
-        if (queryPortState && outHandle_ >= 0 && gAudioApi.outGetPortState) {
-            alignas(8) uint8_t rawSt[64] {};
-            if (gAudioApi.outGetPortState(outHandle_, rawSt) >= 0) {
-                uint16_t stateOutput = 0;
-                uint8_t stateCh = 0;
-                int16_t stateVol = 0;
-                std::memcpy(&stateOutput, rawSt + 0, sizeof(stateOutput));
-                std::memcpy(&stateCh, rawSt + 2, sizeof(stateCh));
-                std::memcpy(&stateVol, rawSt + 4, sizeof(stateVol));
-                lastStateOutput_.store(stateOutput, std::memory_order_relaxed);
-                lastStateChannels_.store(stateCh, std::memory_order_relaxed);
-                lastStateVolume_.store(stateVol, std::memory_order_relaxed);
+        if (hasHwAudio()) {
+            if (queryPortState && outHandle_ >= 0 && hasHwOutGetPortState()) {
+                alignas(8) uint8_t rawSt[64] {};
+                if (hwOutGetPortState(outHandle_, rawSt) >= 0) {
+                    uint16_t stateOutput = 0;
+                    uint8_t stateCh = 0;
+                    int16_t stateVol = 0;
+                    std::memcpy(&stateOutput, rawSt + 0, sizeof(stateOutput));
+                    std::memcpy(&stateCh, rawSt + 2, sizeof(stateCh));
+                    std::memcpy(&stateVol, rawSt + 4, sizeof(stateVol));
+                    lastStateOutput_.store(stateOutput, std::memory_order_relaxed);
+                    lastStateChannels_.store(stateCh, std::memory_order_relaxed);
+                    lastStateVolume_.store(stateVol, std::memory_order_relaxed);
+
+                    // Dynamic routing update for VOICE / PERSONAL (AUD-3).
+                    // Never evict BGM/MAIN/AUX on a transient stOut==0 or failed query.
+                    const int32_t actPort = activePortType_.load(std::memory_order_relaxed);
+                    if (actPort == static_cast<int32_t>(AudioOutPortPreference::Voice) ||
+                        actPort == static_cast<int32_t>(AudioOutPortPreference::Personal)) {
+                        outRouted_.store(stateOutput != 0, std::memory_order_release);
+                    }
+                }
             }
+            char buf[224];
+            std::snprintf(
+                buf,
+                sizeof(buf),
+                "req=%d act=%d g=%d h=0x%08X u=0x%X stOut=0x%X ch=%u stVol=%d outRc=0x%08X pk=%d cnt=%llu",
+                requestedPortType_.load(std::memory_order_relaxed),
+                activePortType_.load(std::memory_order_relaxed),
+                outGrainSamples_,
+                static_cast<unsigned>(outHandle_),
+                static_cast<unsigned>(activeUserId_.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(lastStateOutput_.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(lastStateChannels_.load(std::memory_order_relaxed)),
+                static_cast<int>(lastStateVolume_.load(std::memory_order_relaxed)),
+                static_cast<unsigned>(lastOutRc_.load(std::memory_order_relaxed)),
+                lastPeak_.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(voiceGrainCount_.load(std::memory_order_relaxed)));
+            std::lock_guard<std::mutex> lk(diagMutex_);
+            diagSnapshot_ = buf;
+        } else {
+            (void)queryPortState;
+            std::lock_guard<std::mutex> lk(diagMutex_);
+            diagSnapshot_ = "host-stub";
         }
-        char buf[224];
-        std::snprintf(
-            buf,
-            sizeof(buf),
-            "req=%d act=%d g=%d h=0x%08X u=0x%X stOut=0x%X ch=%u stVol=%d outRc=0x%08X pk=%d cnt=%llu",
-            requestedPortType_.load(std::memory_order_relaxed),
-            activePortType_.load(std::memory_order_relaxed),
-            outGrainSamples_,
-            static_cast<unsigned>(outHandle_),
-            static_cast<unsigned>(activeUserId_.load(std::memory_order_relaxed)),
-            static_cast<unsigned>(lastStateOutput_.load(std::memory_order_relaxed)),
-            static_cast<unsigned>(lastStateChannels_.load(std::memory_order_relaxed)),
-            static_cast<int>(lastStateVolume_.load(std::memory_order_relaxed)),
-            static_cast<unsigned>(lastOutRc_.load(std::memory_order_relaxed)),
-            lastPeak_.load(std::memory_order_relaxed),
-            static_cast<unsigned long long>(voiceGrainCount_.load(std::memory_order_relaxed)));
-        std::lock_guard<std::mutex> lk(diagMutex_);
-        diagSnapshot_ = buf;
-#else
-        (void)queryPortState;
-        std::lock_guard<std::mutex> lk(diagMutex_);
-        diagSnapshot_ = "host-stub";
-#endif
     };
 
-#ifdef __PS4__
-    // Prime one silent grain on PS4 so playbackProgress_ and outHealth_ reflect real Output() status (A1).
-    if (outHandle_ >= 0 && gAudioApi.outOutput) {
-        const int32_t primeRc = gAudioApi.outOutput(outHandle_, grainBufs[0]);
-        lastOutRc_.store(primeRc, std::memory_order_relaxed);
-        if (primeRc >= 0) {
+    auto runHandleSilenceProbe = [&]() {
+        if (!hasHwAudio() || outHandle_ < 0 || !hasHwOutOutput()) {
+            return;
+        }
+        std::memset(grainBufs[bufIdx], 0, stereoCount * sizeof(int16_t));
+        const int32_t probeRc = hwOutOutput(outHandle_, grainBufs[bufIdx]);
+        bufIdx ^= 1;
+        lastOutRc_.store(probeRc, std::memory_order_relaxed);
+        if (probeRc >= 0) {
             outHealth_.store(OutputHealth::Healthy, std::memory_order_release);
             playbackProgress_.fetch_add(1, std::memory_order_relaxed);
+            needsHandleProbe = false;
+            consecutiveOutErrs = 0;
+            reopenBackoffMs = 500u;
+            publishDiagSnapshot(true);
+        } else {
+            if (hasHwOutClose()) {
+                hwOutClose(outHandle_);
+            }
+            outHandle_ = -1;
+            spkOpen_.store(false, std::memory_order_relaxed);
+            outRouted_.store(false, std::memory_order_release);
+            outHealth_.store(OutputHealth::Failed, std::memory_order_release);
+            needsHandleProbe = false;
+            bgmRecoveryRound = 0;
+            nextReopenUs = nowAudioUs() + static_cast<uint64_t>(reopenBackoffMs) * 1000ULL;
+            reopenBackoffMs = std::min<uint32_t>(2000u, reopenBackoffMs * 2u);
+            publishDiagSnapshot(false);
+        }
+    };
+
+    if (hasHwAudio()) {
+        if (outHandle_ >= 0 && hasHwOutOutput()) {
+            runHandleSilenceProbe();
         } else {
             outHealth_.store(OutputHealth::Failed, std::memory_order_release);
         }
-    } else {
-        outHealth_.store(OutputHealth::Failed, std::memory_order_release);
     }
-#endif
     publishDiagSnapshot(true);
 
     {
@@ -797,32 +1144,45 @@ void Ps4Audio::playbackLoop() {
 
     while (running_.load(std::memory_order_relaxed)) {
         playbackLiveness_.fetch_add(1, std::memory_order_relaxed);
-#ifdef __PS4__
-        // Recover missing AudioOut handle BEFORE silence/external-sink early continues (AUD-3).
-        if (outHandle_ < 0) {
-            outHealth_.store(OutputHealth::Failed, std::memory_order_release);
-            outRouted_.store(false, std::memory_order_release);
-            const uint64_t retryNowUs = nowAudioUs();
-            if (retryNowUs >= nextReopenUs && gAudioApi.outOpen && running_.load(std::memory_order_acquire)) {
-                nextReopenUs = retryNowUs + static_cast<uint64_t>(reopenBackoffMs) * 1000ULL;
-                reopenBackoffMs = std::min<uint32_t>(2000u, reopenBackoffMs * 2u);
-                if (openOutputPortForRole(false, true) || openOutputPortForRole(true, true)) {
-                    syncGrainFromHandle();
-                    consecutiveOutErrs = 0;
-                    reopenBackoffMs = 500u;
-                    logNextHwResume = true;
-                    publishDiagSnapshot(true);
+
+        if (hasHwAudio()) {
+            // Non-blocking scheduled recovery BEFORE silence/external-sink early continues (AUD-3 / AUD-4).
+            if (outHandle_ < 0) {
+                outHealth_.store(OutputHealth::Failed, std::memory_order_release);
+                outRouted_.store(false, std::memory_order_release);
+                const uint64_t retryNowUs = nowAudioUs();
+                if (retryNowUs >= nextReopenUs && hasHwOutOpen() && running_.load(std::memory_order_acquire)) {
+                    const uint32_t prevRound = bgmRecoveryRound;
+                    if (tryRecoverOutputNonBlocking(bgmRecoveryRound, logNextHwResume)) {
+                        syncGrainFromHandle();
+                        outHealth_.store(OutputHealth::Pending, std::memory_order_release);
+                        needsHandleProbe = true;
+                        consecutiveOutErrs = 0;
+                        reopenBackoffMs = 500u;
+                        publishDiagSnapshot(true);
+                    } else if (isBackgroundDaemon_ && bgmRecoveryRound > prevRound && bgmRecoveryRound < 4u) {
+                        nextReopenUs = retryNowUs + 60000ULL;
+                    } else {
+                        nextReopenUs = retryNowUs + static_cast<uint64_t>(reopenBackoffMs) * 1000ULL;
+                        reopenBackoffMs = std::min<uint32_t>(2000u, reopenBackoffMs * 2u);
+                    }
                 }
             }
+            // Probe EVERY newly opened handle once with aligned silence before idle continue (AUD-3).
+            if (outHandle_ >= 0 && needsHandleProbe) {
+                runHandleSilenceProbe();
+            }
         }
-#endif
+
         int16_t* grainStereo = grainBufs[bufIdx];
         constexpr size_t kMaxPlayBacklog = static_cast<size_t>(kOpusFrameSamples) * 2u * 3u;
         constexpr size_t kTargetPlayBacklog = static_cast<size_t>(kOpusFrameSamples) * 2u * 1u;
         const float outVol = outputVolume_.load(std::memory_order_relaxed);
         const size_t avail = playbackRing_->availableRead();
         if (avail > kMaxPlayBacklog) {
-            playbackRing_->discard(avail - kTargetPlayBacklog);
+            const size_t dropSamples = avail - kTargetPlayBacklog;
+            playbackRing_->discard(dropSamples);
+            playbackDroppedFrames_.fetch_add(static_cast<uint64_t>(dropSamples / 2u), std::memory_order_relaxed);
         }
 
         const size_t streamAvail = streamPlaybackRing_->availableRead();
@@ -934,6 +1294,13 @@ void Ps4Audio::playbackLoop() {
         if (silentStreak > 20u) {
             pacingAnchorUs = 0;
             pacedFrames = 0;
+            if (hasHwAudio()) {
+                const uint64_t snapNowUs = nowAudioUs();
+                if (snapNowUs >= nextDiagUpdateUs) {
+                    nextDiagUpdateUs = snapNowUs + 200000ULL;
+                    publishDiagSnapshot(true);
+                }
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
             continue;
         }
@@ -990,122 +1357,114 @@ void Ps4Audio::playbackLoop() {
             }
         }
 
-#ifdef __PS4__
-        if (outHandle_ >= 0 && gAudioApi.outOutput) {
-            const int32_t outRc = gAudioApi.outOutput(outHandle_, grainStereo);
-            bufIdx ^= 1;
-            lastOutRc_.store(outRc, std::memory_order_relaxed);
-            voiceGrainCount_.store(voiceGrains, std::memory_order_relaxed);
-            if (grainPeak > 0) {
-                lastPeak_.store(grainPeak, std::memory_order_relaxed);
-            }
-            if (logNextHwResume) {
-                logNextHwResume = false;
-                uint16_t stOut = 0;
-                uint8_t stCh = 0;
-                int16_t stVol = 0;
-                if (gAudioApi.outGetPortState) {
-                    alignas(8) uint8_t rawSt[64] {};
-                    if (gAudioApi.outGetPortState(outHandle_, rawSt) >= 0) {
-                        std::memcpy(&stOut, rawSt + 0, sizeof(stOut));
-                        std::memcpy(&stCh, rawSt + 2, sizeof(stCh));
-                        std::memcpy(&stVol, rawSt + 4, sizeof(stVol));
+        if (hasHwAudio()) {
+            if (outHandle_ >= 0 && hasHwOutOutput()) {
+                const int32_t outRc = hwOutOutput(outHandle_, grainStereo);
+                bufIdx ^= 1;
+                lastOutRc_.store(outRc, std::memory_order_relaxed);
+                voiceGrainCount_.store(voiceGrains, std::memory_order_relaxed);
+                if (grainPeak > 0) {
+                    lastPeak_.store(grainPeak, std::memory_order_relaxed);
+                }
+                if (logNextHwResume) {
+                    logNextHwResume = false;
+                    uint16_t stOut = 0;
+                    uint8_t stCh = 0;
+                    int16_t stVol = 0;
+                    if (hasHwOutGetPortState()) {
+                        alignas(8) uint8_t rawSt[64] {};
+                        if (hwOutGetPortState(outHandle_, rawSt) >= 0) {
+                            std::memcpy(&stOut, rawSt + 0, sizeof(stOut));
+                            std::memcpy(&stCh, rawSt + 2, sizeof(stCh));
+                            std::memcpy(&stVol, rawSt + 4, sizeof(stVol));
+                        }
                     }
+                    char rbuf[200];
+                    std::snprintf(
+                        rbuf,
+                        sizeof(rbuf),
+                        "RESUMED BG AudioOut u=0x%X port=%d h=0x%08X outRc=0x%08X stOut=0x%X ch=%u stVol=%d peak=%d",
+                        static_cast<unsigned>(activeUserId_.load(std::memory_order_relaxed)),
+                        activePortType_.load(std::memory_order_relaxed),
+                        static_cast<unsigned>(outHandle_),
+                        static_cast<unsigned>(outRc),
+                        static_cast<unsigned>(stOut),
+                        static_cast<unsigned>(stCh),
+                        static_cast<int>(stVol),
+                        grainPeak);
+                    PSC_LOG_INFO("AUD", rbuf);
                 }
-                char rbuf[200];
-                std::snprintf(
-                    rbuf,
-                    sizeof(rbuf),
-                    "RESUMED BG AudioOut u=0x%X port=%d h=0x%08X outRc=0x%08X stOut=0x%X ch=%u stVol=%d peak=%d",
-                    static_cast<unsigned>(activeUserId_.load(std::memory_order_relaxed)),
-                    activePortType_.load(std::memory_order_relaxed),
-                    static_cast<unsigned>(outHandle_),
-                    static_cast<unsigned>(outRc),
-                    static_cast<unsigned>(stOut),
-                    static_cast<unsigned>(stCh),
-                    static_cast<int>(stVol),
-                    grainPeak);
-                PSC_LOG_INFO("AUD", rbuf);
-            }
 
-            if (outRc < 0) {
-                ++consecutiveOutErrs;
-                if (consecutiveOutErrs >= 10u) {
-                    outHealth_.store(OutputHealth::Failed, std::memory_order_release);
-                }
-            } else {
-                consecutiveOutErrs = 0;
-                reopenBackoffMs = 500u;
-                outHealth_.store(OutputHealth::Healthy, std::memory_order_release);
-                playbackProgress_.fetch_add(1, std::memory_order_relaxed);
-                if (hasVoice) {
-                    playbackFramesPlayed_.fetch_add(static_cast<uint64_t>(grainFrames), std::memory_order_relaxed);
-                }
-            }
-            const uint64_t snapNowUs = nowAudioUs();
-            if (snapNowUs >= nextDiagUpdateUs) {
-                nextDiagUpdateUs = snapNowUs + 500000ULL;
-                publishDiagSnapshot(true);
-            }
-
-            const bool firstNonZero = (grainPeak > 0 && voiceGrains == 1);
-            const bool periodic = (voiceGrains > 0 && (voiceGrains % 1000ULL) == 0ULL && grainPeak > 0);
-            const bool newErr = (outRc < 0 && outRc != lastOutRc);
-            if (firstNonZero || periodic || newErr) {
-                char buf[160];
-                std::snprintf(
-                    buf,
-                    sizeof(buf),
-                    "playback stats: handle=0x%08X voice=%llu empty=%llu peak=%d outRc=0x%08X",
-                    static_cast<unsigned>(outHandle_),
-                    static_cast<unsigned long long>(voiceGrains),
-                    static_cast<unsigned long long>(emptyGrains),
-                    periodMaxPeak,
-                    static_cast<unsigned>(outRc));
-                PSC_LOG_INFO("AUD", buf);
-                periodMaxPeak = 0;
-            }
-            lastOutRc = outRc;
-            const bool immediateResumeReopen = (outRc < 0 && applyResumeFade == false && consecutiveOutErrs == 1u &&
-                                                lastStateOutput_.load(std::memory_order_relaxed) == 0);
-            if ((outRc < 0 && (consecutiveOutErrs >= 10u || immediateResumeReopen)) &&
-                gAudioApi.outClose && gAudioApi.outOpen) {
-                // Reopen through the unified role policy — UI/embedded NEVER opens BGM (AUD-1).
-                PSC_LOG_WARN("AUD", "Reopening AudioOut port after output error rc=" + std::to_string(outRc));
-                gAudioApi.outClose(outHandle_);
-                outHandle_ = -1;
-                spkOpen_.store(false, std::memory_order_relaxed);
-                outRouted_.store(false, std::memory_order_release);
-                for (int w = 0; w < 5 && running_.load(std::memory_order_acquire); ++w) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
-                if (running_.load(std::memory_order_acquire) &&
-                    (openOutputPortForRole(false, true) || openOutputPortForRole(true, true))) {
-                    syncGrainFromHandle();
+                if (outRc < 0) {
+                    ++consecutiveOutErrs;
+                    if (consecutiveOutErrs >= 10u) {
+                        outHealth_.store(OutputHealth::Failed, std::memory_order_release);
+                    }
+                } else {
                     consecutiveOutErrs = 0;
                     reopenBackoffMs = 500u;
-                    logNextHwResume = true;
-                    publishDiagSnapshot(true);
-                } else {
-                    nextReopenUs = nowAudioUs() + 500000ULL;
+                    outHealth_.store(OutputHealth::Healthy, std::memory_order_release);
+                    playbackProgress_.fetch_add(1, std::memory_order_relaxed);
+                    if (hasVoice) {
+                        playbackFramesPlayed_.fetch_add(static_cast<uint64_t>(grainFrames), std::memory_order_relaxed);
+                    }
                 }
+                const uint64_t snapNowUs = nowAudioUs();
+                if (snapNowUs >= nextDiagUpdateUs) {
+                    nextDiagUpdateUs = snapNowUs + 200000ULL;
+                    publishDiagSnapshot(true);
+                }
+
+                const bool firstNonZero = (grainPeak > 0 && voiceGrains == 1);
+                const bool periodic = (voiceGrains > 0 && (voiceGrains % 1000ULL) == 0ULL && grainPeak > 0);
+                const bool newErr = (outRc < 0 && outRc != lastOutRc);
+                if (firstNonZero || periodic || newErr) {
+                    char buf[160];
+                    std::snprintf(
+                        buf,
+                        sizeof(buf),
+                        "playback stats: handle=0x%08X voice=%llu empty=%llu peak=%d outRc=0x%08X",
+                        static_cast<unsigned>(outHandle_),
+                        static_cast<unsigned long long>(voiceGrains),
+                        static_cast<unsigned long long>(emptyGrains),
+                        periodMaxPeak,
+                        static_cast<unsigned>(outRc));
+                    PSC_LOG_INFO("AUD", buf);
+                    periodMaxPeak = 0;
+                }
+                lastOutRc = outRc;
+                const bool immediateResumeReopen = (outRc < 0 && applyResumeFade == false && consecutiveOutErrs == 1u &&
+                                                    lastStateOutput_.load(std::memory_order_relaxed) == 0);
+                if ((outRc < 0 && (consecutiveOutErrs >= 10u || immediateResumeReopen)) &&
+                    hasHwOutClose() && hasHwOutOpen()) {
+                    // Schedule non-blocking reopen on next iteration so externalSink_ never stalls (AUD-3 / AUD-4).
+                    PSC_LOG_WARN("AUD", "Scheduling AudioOut reopen after output error rc=" + std::to_string(outRc));
+                    hwOutClose(outHandle_);
+                    outHandle_ = -1;
+                    spkOpen_.store(false, std::memory_order_relaxed);
+                    outRouted_.store(false, std::memory_order_release);
+                    outHealth_.store(OutputHealth::Failed, std::memory_order_release);
+                    needsHandleProbe = false;
+                    bgmRecoveryRound = 0;
+                    nextReopenUs = nowAudioUs() + 50000ULL;
+                    publishDiagSnapshot(false);
+                }
+            } else {
+                outHealth_.store(OutputHealth::Failed, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
         } else {
-            outHealth_.store(OutputHealth::Failed, std::memory_order_release);
+            if (logNextHwResume) {
+                logNextHwResume = false;
+                PSC_LOG_INFO("AUD", "RESUMED BG AudioOut (host) peak=" + std::to_string(grainPeak));
+            }
+            outHealth_.store(OutputHealth::Healthy, std::memory_order_release);
+            playbackProgress_.fetch_add(1, std::memory_order_relaxed);
+            if (hasVoice) {
+                playbackFramesPlayed_.fetch_add(static_cast<uint64_t>(grainFrames), std::memory_order_relaxed);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-#else
-        if (logNextHwResume) {
-            logNextHwResume = false;
-            PSC_LOG_INFO("AUD", "RESUMED BG AudioOut (host) peak=" + std::to_string(grainPeak));
-        }
-        outHealth_.store(OutputHealth::Healthy, std::memory_order_release);
-        playbackProgress_.fetch_add(1, std::memory_order_relaxed);
-        if (hasVoice) {
-            playbackFramesPlayed_.fetch_add(static_cast<uint64_t>(grainFrames), std::memory_order_relaxed);
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-#endif
     }
 }
 

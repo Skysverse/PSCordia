@@ -127,10 +127,29 @@ bool AudioFrameServer::hasClient() const {
     return cur >= lastAck && (cur - lastAck) < kAudioAckLeaseTimeoutUs;
 }
 
+bool AudioFrameServer::advancePsafAck(uint32_t seq, uint64_t sentFrames, uint64_t& inOutPlayedFrames) {
+    const uint32_t delta = seq - static_cast<uint32_t>(inOutPlayedFrames);
+    const uint64_t outstanding = (sentFrames >= inOutPlayedFrames) ? (sentFrames - inOutPlayedFrames) : 0ULL;
+    if (delta == 0u || delta >= 0x80000000u || static_cast<uint64_t>(delta) > outstanding) {
+        return false;
+    }
+    inOutPlayedFrames += static_cast<uint64_t>(delta);
+    return true;
+}
+
 bool AudioFrameServer::start(uint16_t port) {
-    if (running_.exchange(true)) {
+    std::lock_guard<std::mutex> lc(lifecycleMutex_);
+    if (running_.load(std::memory_order_acquire)) {
         return true;
     }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    if (listenFd_ >= 0) {
+        close(listenFd_);
+        listenFd_ = -1;
+    }
+    running_.store(true, std::memory_order_release);
     port_.store(port, std::memory_order_relaxed);
     clientConnected_.store(false, std::memory_order_relaxed);
     clientHandshakeOk_.store(false, std::memory_order_relaxed);
@@ -184,9 +203,8 @@ bool AudioFrameServer::start(uint16_t port) {
 }
 
 void AudioFrameServer::stop() {
-    if (!running_.exchange(false, std::memory_order_release)) {
-        return;
-    }
+    std::lock_guard<std::mutex> lc(lifecycleMutex_);
+    running_.store(false, std::memory_order_release);
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -236,10 +254,11 @@ void AudioFrameServer::runLoop() {
     uint32_t lastAckSeq = 0;
     bool hasIdleSeq = false;
     uint32_t lastIdleSeq = 0;
-    bool hasFrameAck = false;
-    uint32_t lastAckedFrames = 0;
-    uint32_t totalSentFrames = 0;
-    uint64_t unackedActiveFrames = 0;
+    bool usesPsaf = false;
+    bool usesLegacyPsak = false;
+    uint64_t sentFrames = 0;
+    uint64_t playedFrames = 0;
+    uint64_t activeEndFrames = 0;
     uint64_t lastPsakUs = 0;
     uint64_t lastPsaiUs = 0;
 
@@ -268,8 +287,8 @@ void AudioFrameServer::runLoop() {
             ? static_cast<int32_t>((now - lastPsakUs) / 1000ULL) : -1;
         ev.psaiAgeMs = (lastPsaiUs > 0 && now >= lastPsaiUs)
             ? static_cast<int32_t>((now - lastPsaiUs) / 1000ULL) : -1;
-        ev.sentFrames = totalSentFrames;
-        ev.ackedFrames = lastAckedFrames;
+        ev.sentFrames = static_cast<uint32_t>(sentFrames);
+        ev.ackedFrames = static_cast<uint32_t>(playedFrames);
         ev.droppedAge = droppedAge_.load(std::memory_order_relaxed);
         ev.droppedCap = droppedCap_.load(std::memory_order_relaxed);
         return ev;
@@ -298,10 +317,11 @@ void AudioFrameServer::runLoop() {
         lastAckSeq = 0;
         hasIdleSeq = false;
         lastIdleSeq = 0;
-        hasFrameAck = false;
-        lastAckedFrames = 0;
-        totalSentFrames = 0;
-        unackedActiveFrames = 0;
+        usesPsaf = false;
+        usesLegacyPsak = false;
+        sentFrames = 0;
+        playedFrames = 0;
+        activeEndFrames = 0;
         lastPsakUs = 0;
         lastPsaiUs = 0;
         queue_.clear();
@@ -310,7 +330,7 @@ void AudioFrameServer::runLoop() {
 
     auto dropOwner = [&](const char* reason, DiagEventKind kind) {
         const uint64_t dropNowUs = nowUs();
-        const bool hadPcmPending = (unackedActiveFrames > 0);
+        const bool hadPcmPending = (playedFrames < activeEndFrames);
         const BridgeDiagEvent ev = makeDiag(kind, ownerGen, dropNowUs);
         recordDiagEvent(ev);
         if (ownerFd >= 0) {
@@ -340,27 +360,11 @@ void AudioFrameServer::runLoop() {
 
     auto applyOwnerAck = [&](uint32_t magic, uint32_t seq, uint64_t ackNowUs) -> bool {
         if (magic == kAudioAckFramesMagic) {
-            // Cumulative real-frame ACK (AUD-5 / REL-1): clamp credited delta to sent frames.
-            const bool wasInitialized = hasFrameAck;
-            const uint32_t prevAcked = lastAckedFrames;
-            uint32_t delta = 0;
-            int32_t diff = 0;
-            if (!hasFrameAck) {
-                hasFrameAck = true;
-                lastAckedFrames = seq;
-                delta = seq;
-            } else {
-                diff = static_cast<int32_t>(seq - lastAckedFrames);
-                if (diff > 0) {
-                    delta = static_cast<uint32_t>(diff);
-                    lastAckedFrames = seq;
-                }
+            if (usesLegacyPsak) {
+                return true;
             }
-            if (!wasInitialized || diff > 0) {
-                const int32_t sentBudget = static_cast<int32_t>(totalSentFrames - prevAcked);
-                const uint32_t maxCredible = (sentBudget > 0) ? static_cast<uint32_t>(sentBudget) : 0u;
-                const uint32_t credited = std::min(delta, maxCredible);
-                unackedActiveFrames = (credited >= unackedActiveFrames) ? 0ULL : (unackedActiveFrames - credited);
+            if (advancePsafAck(seq, sentFrames, playedFrames)) {
+                usesPsaf = true;
                 lastPsakUs = ackNowUs;
                 lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
                 clientHandshakeOk_.store(true, std::memory_order_relaxed);
@@ -368,20 +372,23 @@ void AudioFrameServer::runLoop() {
             return true;
         }
         if (magic == kAudioAckMagic) {
-            // Legacy PSAK compatibility.
+            if (usesPsaf) {
+                return true;
+            }
             if (!hasAckSeq || static_cast<int32_t>(seq - lastAckSeq) > 0) {
+                usesLegacyPsak = true;
                 hasAckSeq = true;
                 lastAckSeq = seq;
                 lastPsakUs = ackNowUs;
-                unackedActiveFrames = 0;
+                activeEndFrames = playedFrames;
                 lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
                 clientHandshakeOk_.store(true, std::memory_order_relaxed);
             }
             return true;
         }
         if (magic == kAudioAckIdleMagic) {
-            // Silence liveness ACK cannot renew lease while active PCM is unacked (AUD-5).
-            if (unackedActiveFrames == 0 &&
+            // Silence liveness ACK cannot renew lease while active PCM is unacked (REL-1).
+            if (playedFrames >= activeEndFrames &&
                 (!hasIdleSeq || static_cast<int32_t>(seq - lastIdleSeq) > 0)) {
                 hasIdleSeq = true;
                 lastIdleSeq = seq;
@@ -430,6 +437,15 @@ void AudioFrameServer::runLoop() {
 
         if (!running_.load(std::memory_order_relaxed)) {
             break;
+        }
+
+        // 0. Enforce strict owner lease expiration BEFORE applying late ACKs (REL-2).
+        if (ownerFd >= 0) {
+            const uint64_t preAckUs = nowUs();
+            const uint64_t preLastAck = lastClientAckUs_.load(std::memory_order_relaxed);
+            if (preAckUs >= preLastAck && (preAckUs - preLastAck) >= kAudioAckLeaseTimeoutUs) {
+                dropOwner("lease expired", DiagEventKind::LeaseExpired);
+            }
         }
 
         // 1. Always process incoming owner ACKs BEFORE TX or accept churn (AUD-3).
@@ -520,9 +536,13 @@ void AudioFrameServer::runLoop() {
                                 break;
                             }
                             const uint64_t promoUs = nowUs();
-                            // REL-3: a stray PSAI candidate must NOT evict a healthy active owner.
-                            if (ownerFd >= 0 && hasClient() && magic == kAudioAckIdleMagic) {
-                                PSC_LOG_INFO("AUD-IPC", "Rejecting PSAI candidate while active owner lease is healthy");
+                            // REL-3: NO candidate (PSAI/PSAK/PSAF) may evict a healthy active owner.
+                            if (ownerFd >= 0 && hasClient()) {
+                                PSC_LOG_INFO("AUD-IPC", "Rejecting relay candidate while active owner lease is healthy");
+                                candFailed = true;
+                                break;
+                            }
+                            if (magic == kAudioAckFramesMagic && seq != 0u) {
                                 candFailed = true;
                                 break;
                             }
@@ -542,7 +562,15 @@ void AudioFrameServer::runLoop() {
                             }
                             clientConnected_.store(true, std::memory_order_relaxed);
                             clientHandshakeOk_.store(false, std::memory_order_relaxed);
-                            applyOwnerAck(magic, seq, promoUs);
+                            if (magic == kAudioAckFramesMagic) {
+                                usesPsaf = true;
+                                playedFrames = 0;
+                                lastPsakUs = promoUs;
+                                lastClientAckUs_.store(promoUs, std::memory_order_relaxed);
+                                clientHandshakeOk_.store(true, std::memory_order_relaxed);
+                            } else {
+                                applyOwnerAck(magic, seq, promoUs);
+                            }
                             recordDiagEvent(makeDiag(DiagEventKind::Promoted, ownerGen, promoUs));
                             PSC_LOG_INFO("AUD-IPC", "Relay audio client promoted (gen=" +
                                          std::to_string(ownerGen) + " replaced=" + (replaced ? "1" : "0") + ")");
@@ -643,9 +671,9 @@ void AudioFrameServer::runLoop() {
             }
             if (ownerFd >= 0 && txInFlight && txOffset == txLen) {
                 txInFlight = false;
-                totalSentFrames += txFrames;
+                sentFrames += static_cast<uint64_t>(txFrames);
                 if (txHasNonZero) {
-                    unackedActiveFrames += txFrames;
+                    activeEndFrames = sentFrames;
                 }
             }
         }
@@ -754,7 +782,10 @@ void AudioFrameClient::runLoop() {
         int rcvBuf = 8192;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
+        // Clear stale pre-connection PCM before anchoring the new PSAF generation (REL-1).
+        audio->clearPlaybackRing();
         const uint64_t sessionBaseFrames = audio->playbackFramesPlayed();
+        const uint64_t sessionBaseDiscards = audio->playbackDroppedFrames();
         uint64_t lastFrames = sessionBaseFrames;
         uint64_t lastProgress = audio->playbackProgress();
         uint64_t lastLiveness = audio->playbackLiveness();
@@ -786,6 +817,10 @@ void AudioFrameClient::runLoop() {
         while (active_.load(std::memory_order_relaxed)) {
             audio = targetAudio_.load(std::memory_order_relaxed);
             if (!audio || !audio->isRelayEligible()) {
+                break;
+            }
+            if (!useLegacyPsak && audio->playbackDroppedFrames() != sessionBaseDiscards) {
+                // Backlog was discarded; reconnect cleanly so discarded frames are never reported as played (REL-1).
                 break;
             }
 
