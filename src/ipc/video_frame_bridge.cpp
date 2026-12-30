@@ -79,15 +79,13 @@ bool VideoFrameServer::start(uint16_t port) {
 }
 
 void VideoFrameServer::stop() {
-    if (!running_.exchange(false)) {
-        return;
+    running_.store(false, std::memory_order_release);
+    if (worker_.joinable()) {
+        worker_.join();
     }
     if (listenFd_ >= 0) {
         close(listenFd_);
         listenFd_ = -1;
-    }
-    if (worker_.joinable()) {
-        worker_.join();
     }
     clientConnected_.store(false);
     std::lock_guard<std::mutex> lock(queueMutex_);
