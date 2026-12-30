@@ -106,6 +106,7 @@ void DaemonRuntime::runLoop() {
     state.configLoaded = configOk;
     state.configError = cfgErr;
     state.daveEnabled = DaveSession::isCompiledWithDave();
+    state.daemonVersion = kDaemonBuildVersion;
 
     std::atomic<bool> notificationsEnabledAtomic{config.notificationsEnabled};
 
@@ -1068,13 +1069,11 @@ void DaemonRuntime::runLoop() {
                 AppConfig newCfg;
                 std::string path, err;
                 if (loadConfigWithFallback(newCfg, path, err)) {
-                    bool audioPortChanged = false;
                     bool tokenChanged = false;
                     AppConfig cfgCopy;
                     ConnectionStatus gwStatusCopy = ConnectionStatus::Disconnected;
                     {
                         std::lock_guard<std::mutex> lk(stateMutex);
-                        audioPortChanged = (newCfg.audio.outputPort != config.audio.outputPort);
                         tokenChanged = (newCfg.token != config.token ||
                                         newCfg.accountType != config.accountType ||
                                         newCfg.gatewayUrl != config.gatewayUrl ||
@@ -1085,7 +1084,8 @@ void DaemonRuntime::runLoop() {
                     }
                     notificationsEnabledAtomic.store(cfgCopy.notificationsEnabled, std::memory_order_relaxed);
                     if (manageAudio_) {
-                        bool forceReopen = audioPortChanged;
+                        // Never tear down a healthy AudioOut handle (especially singleton BGM) on config reload.
+                        bool forceReopen = !audio->isPlaybackHealthy();
 #ifdef __PS4__
                         int32_t fgUid = 0;
                         if ((sceUserServiceGetForegroundUser(&fgUid) >= 0 || sceUserServiceGetInitialUser(&fgUid) >= 0) &&

@@ -24,6 +24,7 @@ enum class UiPane {
 struct UiViewState {
     bool daemonConnected = false;
     bool daemonIsExternal = false;
+    bool daemonOutdated = false;
     DaemonStateSnapshot snapshot;
     UiPane activePane = UiPane::Guilds;
     // Rail index 0 = Direct Messages (@me); indices 1..N = snapshot.guilds[0..N-1]

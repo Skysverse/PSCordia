@@ -232,7 +232,10 @@ bool Ps4Audio::init(int32_t userId,
     playbackLiveness_.store(0, std::memory_order_relaxed);
     playbackProgress_.store(0, std::memory_order_relaxed);
     playbackFramesPlayed_.store(0, std::memory_order_relaxed);
-    requestedPortType_.store(static_cast<int32_t>(cfg.outputPort), std::memory_order_relaxed);
+    const int32_t autoReqPort = isBackgroundDaemon
+        ? static_cast<int32_t>(AudioOutPortPreference::Bgm)
+        : static_cast<int32_t>(AudioOutPortPreference::Voice);
+    requestedPortType_.store(autoReqPort, std::memory_order_relaxed);
     activePortType_.store(-1, std::memory_order_relaxed);
     activeUserId_.store(0, std::memory_order_relaxed);
     lastVolRc_.store(0, std::memory_order_relaxed);
@@ -266,10 +269,6 @@ bool Ps4Audio::init(int32_t userId,
             }
             return userId_;
         };
-        auto alternateUserForPort = [&](int32_t portType) -> int32_t {
-            const int32_t pref = preferredUserForPort(portType);
-            return (pref == kSystemUserId) ? userId_ : kSystemUserId;
-        };
 
         auto tryOpenAudioPort = [&](int32_t targetUserId, int32_t portType, bool allowUnrouted) -> bool {
             constexpr uint32_t kMixToMainAttr = 0x00020000u;
@@ -282,20 +281,30 @@ bool Ps4Audio::init(int32_t userId,
             uint32_t chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
             uint32_t chosenGrain = kHwGrainSamples;
 
-            for (uint32_t grainLen : grainLengths) {
-                if (portType == static_cast<int32_t>(AudioOutPortPreference::Personal)) {
-                    chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO | kMixToMainAttr;
-                    h = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
-                    if (h < 0) {
+            // Retry singleton BGM (1) briefly on PORT_FULL (0x80260005) before falling back.
+            const int maxOpenAttempts = (portType == static_cast<int32_t>(AudioOutPortPreference::Bgm)) ? 4 : 1;
+            for (int attempt = 0; attempt < maxOpenAttempts; ++attempt) {
+                if (attempt > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                }
+                for (uint32_t grainLen : grainLengths) {
+                    if (portType == static_cast<int32_t>(AudioOutPortPreference::Personal)) {
+                        chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO | kMixToMainAttr;
+                        h = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
+                        if (h < 0) {
+                            chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
+                            h = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
+                        }
+                    } else {
                         chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
                         h = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
                     }
-                } else {
-                    chosenParam = PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO;
-                    h = gAudioApi.outOpen(targetUserId, portType, 0, grainLen, kSampleRate, chosenParam);
+                    if (h >= 0) {
+                        chosenGrain = grainLen;
+                        break;
+                    }
                 }
-                if (h >= 0) {
-                    chosenGrain = grainLen;
+                if (h >= 0 || static_cast<uint32_t>(h) != 0x80260005u) {
                     break;
                 }
             }
@@ -376,34 +385,24 @@ bool Ps4Audio::init(int32_t userId,
             int32_t portType;
             bool skip;
         };
-        const int32_t cfgPort = static_cast<int32_t>(cfg.outputPort);
-        const bool isPersonalReq = (cfgPort == static_cast<int32_t>(AudioOutPortPreference::Personal));
-        const bool preferBgBgmFirst =
-            isBackgroundDaemon &&
-            (cfg.outputPort == AudioOutPortPreference::Voice ||
-             cfg.outputPort == AudioOutPortPreference::Bgm);
-        const std::array<PortCandidate, 8> candidates =
-            isBackgroundDaemon
-                ? std::array<PortCandidate, 8>{{
-                    { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm), !preferBgBgmFirst },
-                    { preferredUserForPort(cfgPort), cfgPort, false },
-                    { alternateUserForPort(cfgPort), cfgPort, isPersonalReq },
-                    { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm), false },
-                    { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Main), false },
-                    { userId_, static_cast<int32_t>(AudioOutPortPreference::Voice), false },
-                    { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Aux), false },
-                    { userId_, static_cast<int32_t>(AudioOutPortPreference::Personal), false }
-                }}
-                : std::array<PortCandidate, 8>{{
-                    { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm), true },
-                    { preferredUserForPort(cfgPort), cfgPort, false },
-                    { alternateUserForPort(cfgPort), cfgPort, isPersonalReq },
-                    { userId_, static_cast<int32_t>(AudioOutPortPreference::Voice), false },
-                    { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Main), false },
-                    { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm), false },
-                    { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Aux), false },
-                    { userId_, static_cast<int32_t>(AudioOutPortPreference::Personal), false }
-                }};
+        // Unified automatic audio routing:
+        // - Background daemon (PSCD00002) always claims BGM (1) first for XMB continuity.
+        // - Foreground UI / embedded mode NEVER opens BGM (1) so it cannot steal PSCD00002's singleton slot.
+        const std::array<PortCandidate, 5> bgCandidates {{
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Bgm), false },
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Main), false },
+            { userId_, static_cast<int32_t>(AudioOutPortPreference::Voice), false },
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Aux), false },
+            { userId_, static_cast<int32_t>(AudioOutPortPreference::Personal), false }
+        }};
+        const std::array<PortCandidate, 5> fgCandidates {{
+            { userId_, static_cast<int32_t>(AudioOutPortPreference::Voice), false },
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Main), false },
+            { userId_, static_cast<int32_t>(AudioOutPortPreference::Personal), false },
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Aux), false },
+            { kSystemUserId, static_cast<int32_t>(AudioOutPortPreference::Main), true }
+        }};
+        const auto& candidates = isBackgroundDaemon ? bgCandidates : fgCandidates;
 
         for (size_t i = 0; i < candidates.size(); ++i) {
             if (candidates[i].skip) {
@@ -429,7 +428,10 @@ bool Ps4Audio::init(int32_t userId,
         }
 
         if (outHandle_ < 0) {
-            tryOpenAudioPort(preferredUserForPort(cfgPort), cfgPort, true);
+            const int32_t fallbackPort = isBackgroundDaemon
+                ? static_cast<int32_t>(AudioOutPortPreference::Main)
+                : static_cast<int32_t>(AudioOutPortPreference::Voice);
+            tryOpenAudioPort(preferredUserForPort(fallbackPort), fallbackPort, true);
         }
         if (outHandle_ < 0) {
             PSC_LOG_WARN("AUD", "All sceAudioOutOpen attempts failed");

@@ -195,17 +195,6 @@ const char* localizedVoiceStatus(VoiceStatus st, bool es) {
     return tr(es, "Voice Idle", "Voz inactiva");
 }
 
-const char* portDisplayLabel(AudioOutPortPreference p) {
-    switch (p) {
-        case AudioOutPortPreference::Aux:      return "AUX (127 - System/Daemon Mix) [Live]";
-        case AudioOutPortPreference::Personal: return "PERSONAL (TV + Headset) [Live]";
-        case AudioOutPortPreference::Main:     return "MAIN (TV / HDMI + All) [Live]";
-        case AudioOutPortPreference::Bgm:      return "BGM (Background TV/HP) [Live]";
-        case AudioOutPortPreference::Voice:    return "VOICE (Chat Headset) [Live]";
-    }
-    return "PERSONAL";
-}
-
 const char* streamQualityDisplayLabel(StreamQualityPreset q, bool es) {
     switch (q) {
         case StreamQualityPreset::Balanced720p60:     return "720p 60fps (4.5 Mbps)";
@@ -1219,8 +1208,8 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
 
     drawGearIcon(kBoxX + 42, kBoxY + 32, withAlpha(pal.accentText, f));
     drawText(tr(es, "USER SETTINGS", "AJUSTES DE USUARIO"), kBoxX + 74, kBoxY + 26, withAlpha(kColText, f), fontTitle_);
-    drawText(tr(es, "Saved to /data/pscordia/config.json — theme & audio port apply immediately",
-                "Guardado en /data/pscordia/config.json — tema y puerto de audio se aplican al instante"),
+    drawText(tr(es, "Saved to /data/pscordia/config.json — audio routing is automatic (UI + XMB + In-Game)",
+                "Guardado en /data/pscordia/config.json — el audio es automatico (App + XMB + Juego)"),
              kBoxX + 42, kBoxY + 64, withAlpha(kColMuted, f), fontSmall_, kBoxW - 84);
     drawRect(kBoxX + 42, kBoxY + 94, kBoxW - 84, 1, withAlpha(pal.divider, f));
 
@@ -1240,8 +1229,8 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
           state.autoOpenStage ? tr(es, "ON (Show Grid on Join)", "SI (Mostrar Grid al entrar)")
                               : tr(es, "OFF (Stay in Chat)", "NO (Quedarse en Chat)"),
           0 },
-        { "PS4 Audio Output Port", "Puerto de Salida de Audio PS4",
-          portDisplayLabel(state.audioOutputPort), 0 },
+        { "PS4 Audio Mode (Auto)", "Audio PS4 (Automatico)",
+          tr(es, "Auto (UI + XMB + Game) — [X] Test", "Auto (App + XMB + Juego) — [X] Probar"), 0 },
         { "Go Live Stream Quality", "Calidad de Stream Go Live",
           streamQualityDisplayLabel(state.streamQuality, es), 0 },
         { "Start Microphone Muted", "Iniciar Microfono Silenciado",
@@ -1252,9 +1241,11 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
           tr(es, "Press [X]", "Pulsa [X]"), 1 },
         { "Background Daemon + In-Game Audio Plugin", "Daemon 2do Plano + Plugin Audio In-Game",
           state.daemonIsExternal
-              ? (state.snapshot.daveEnabled
-                    ? tr(es, "Active — [X] Update", "Activo — [X] Actualizar")
-                    : tr(es, "NO DAVE! [X] Update", "SIN DAVE! [X] Actualizar"))
+              ? (!state.snapshot.daveEnabled
+                    ? tr(es, "NO DAVE! [X] Update", "SIN DAVE! [X] Actualizar")
+                    : (state.daemonOutdated
+                          ? tr(es, "OUTDATED! [X] Update", "DESACTUALIZADO! [X] Actualizar")
+                          : tr(es, "Active — [X] Update", "Activo — [X] Actualizar")))
               : tr(es, "[X] Install (GoldHEN FTP)", "[X] Instalar (FTP GoldHEN)"),
           3 },
         { "Save & Apply Settings", "Guardar y Aplicar Ajustes",
@@ -1938,20 +1929,25 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars, const C
                   tr(es, "[L2] Call", "[L2] Llamar"), kColGreen);
     }
     const bool daemonMissingDave = state.daemonConnected && !snap.daveEnabled;
+    const bool daemonNeedsUpdate = daemonMissingDave || (state.daemonIsExternal && state.daemonOutdated);
     drawBadge(kWidth - 548, 14, 186, 32,
               daemonMissingDave ? kColRedSoft
-                                : (state.daemonIsExternal ? kColGreenSoft
-                                                          : (state.daemonConnected ? kColYellowSoft : kColRedSoft)),
+                                : (daemonNeedsUpdate ? kColYellowSoft
+                                                     : (state.daemonIsExternal ? kColGreenSoft
+                                                                               : (state.daemonConnected ? kColYellowSoft : kColRedSoft))),
               daemonMissingDave ? kColRed
-                                : (state.daemonIsExternal ? kColGreen
-                                                          : (state.daemonConnected ? kColYellow : kColRed)),
+                                : (daemonNeedsUpdate ? kColYellow
+                                                     : (state.daemonIsExternal ? kColGreen
+                                                                               : (state.daemonConnected ? kColYellow : kColRed))),
               daemonMissingDave ? tr(es, "No DAVE! [L3]", "Sin DAVE! [L3]")
-                                : (state.daemonIsExternal ? tr(es, "Daemon: Active", "Daemon: Activo")
-                                                          : (state.daemonConnected ? tr(es, "Embedded Mode", "Modo Embebido")
-                                                                                   : tr(es, "Connecting...", "Conectando..."))),
+                                : (daemonNeedsUpdate ? tr(es, "Update Daemon [L3]", "Act. Daemon [L3]")
+                                                     : (state.daemonIsExternal ? tr(es, "Daemon: Active", "Daemon: Activo")
+                                                                               : (state.daemonConnected ? tr(es, "Embedded Mode", "Modo Embebido")
+                                                                                                        : tr(es, "Connecting...", "Conectando...")))),
               daemonMissingDave ? kColRed
-                                : (state.daemonIsExternal ? kColGreen
-                                                          : (state.daemonConnected ? kColYellow : kColRed)));
+                                : (daemonNeedsUpdate ? kColYellow
+                                                     : (state.daemonIsExternal ? kColGreen
+                                                                               : (state.daemonConnected ? kColYellow : kColRed))));
     drawBadge(kWidth - 348, 14, 166, 32, pal.hover, pal.divider,
               tr(es, "[R3] Login", "[R3] Sesion"), kColText);
     drawBadge(kWidth - 168, 14, 144, 32, pal.hover, pal.divider,

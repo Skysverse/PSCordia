@@ -127,7 +127,6 @@ int main(int /*argc*/, char* /*argv*/[]) {
     Ps4Audio fgAudio;
     AudioFrameClient audioClient;
     bool fgAudioActive = false;
-    AudioOutPortPreference fgAudioPort = localCfg.audio.outputPort;
     const uint64_t uiStartMs = SDL_GetTicks64();
 
     // Async GoldHEN FTP installer state so the UI loop never freezes (FTP-3).
@@ -149,6 +148,8 @@ int main(int /*argc*/, char* /*argv*/[]) {
     bool wasConnected = false;
     bool triedDaemonLaunch = false;
     bool pendingConfigReload = false;
+    bool receivedInitialSnapshot = false;
+    bool triedAutoDaemonUpdate = false;
 
     enum class ImeTarget {
         None,
@@ -257,10 +258,12 @@ int main(int /*argc*/, char* /*argv*/[]) {
         }
         view.daemonConnected = ipcClient.isConnected();
         view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning();
+        if (!view.daemonIsExternal || !view.daemonConnected) {
+            view.daemonOutdated = false;
+        }
         if (view.daemonIsExternal && !fgAudioActive) {
             if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
                 fgAudio.waitForOutputReady(250)) {
-                fgAudioPort = localCfg.audio.outputPort;
                 audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
                 fgAudioActive = true;
             } else {
@@ -287,9 +290,40 @@ int main(int /*argc*/, char* /*argv*/[]) {
             const std::string evName = ipcEv.value("event", "");
             if (evName == "state_snapshot") {
                 view.snapshot = ipc::parseStateSnapshot(ipcEv);
+                receivedInitialSnapshot = true;
+                view.daemonOutdated = view.daemonIsExternal && view.daemonConnected &&
+                                      (view.snapshot.daemonVersion != kDaemonBuildVersion);
                 view.bannerError.clear();
                 if (view.snapshot.voiceStatus == VoiceStatus::Connected && view.autoOpenStage) {
                     view.voiceStageMode = true;
+                }
+                if (receivedInitialSnapshot && view.daemonOutdated && !triedAutoDaemonUpdate &&
+                    !installRunning.load(std::memory_order_acquire)) {
+                    triedAutoDaemonUpdate = true;
+                    if (installThread.joinable()) {
+                        installThread.join();
+                    }
+                    installRunning.store(true, std::memory_order_release);
+                    installDone.store(false, std::memory_order_release);
+                    const bool esCopy = view.uiSpanish;
+                    const bool started = installThread.start([&, esCopy]() {
+                        std::string instMsg;
+                        const bool ok = installBundledDaemonViaGoldHenFtp(instMsg, esCopy);
+                        if (ok) {
+                            instMsg = esCopy
+                                ? "Daemon actualizado automaticamente — reinicia la PS4 para aplicar."
+                                : "Auto-updated Daemon + PRX — restart PS4 to apply.";
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(installMsgMutex);
+                            installResultMsg = instMsg;
+                        }
+                        installRunning.store(false, std::memory_order_release);
+                        installDone.store(true, std::memory_order_release);
+                    }, 256u * 1024u);
+                    if (!started) {
+                        installRunning.store(false, std::memory_order_release);
+                    }
                 }
             } else if (evName == "gateway_status") {
                 view.snapshot.gatewayStatus = static_cast<ConnectionStatus>(ipcEv.value("status", 0));
@@ -648,55 +682,11 @@ int main(int /*argc*/, char* /*argv*/[]) {
                         view.autoOpenStage = !view.autoOpenStage;
                         localCfg.autoOpenStage = view.autoOpenStage;
                     } else if (view.selectedSettingIdx == 3) {
-                        constexpr AudioOutPortPreference kPorts[5] = {
-                            AudioOutPortPreference::Aux,
-                            AudioOutPortPreference::Personal,
-                            AudioOutPortPreference::Main,
-                            AudioOutPortPreference::Bgm,
-                            AudioOutPortPreference::Voice
-                        };
-                        int cur = 0;
-                        for (int pi = 0; pi < 5; ++pi) {
-                            if (kPorts[pi] == view.audioOutputPort) { cur = pi; break; }
-                        }
-                        if (!pad.justPressed(PadButton::Cross)) {
-                            view.audioOutputPort = kPorts[(cur + dir + 5) % 5];
-                        }
-                        // Save and apply audio port immediately + play a short test chime!
-                        AppConfig diskCfg;
-                        std::string diskPath, diskErr;
-                        if (loadConfigWithFallback(diskCfg, diskPath, diskErr)) {
-                            localCfg = diskCfg;
-                            loadedPath = diskPath;
-                        }
-                        localCfg.audio.outputPort = view.audioOutputPort;
-                        const std::string targetPath = loadedPath.empty() ? kDefaultConfigPath : loadedPath;
-                        std::string saveErr;
-                        if (saveConfig(targetPath, localCfg, saveErr)) {
-                            if (fgAudioActive) {
-                                if (fgAudioPort != localCfg.audio.outputPort) {
-                                    // Stop and join audioClient BEFORE reopening fgAudio rings (A2).
-                                    audioClient.setActive(false, nullptr);
-                                    fgAudio.shutdown();
-                                    if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
-                                        fgAudio.waitForOutputReady(250)) {
-                                        fgAudioPort = localCfg.audio.outputPort;
-                                        audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
-                                    } else {
-                                        fgAudio.shutdown();
-                                        fgAudioActive = false;
-                                    }
-                                }
-                            }
-                            view.settingsNotice = view.uiSpanish
-                                ? "Puerto de audio aplicado + tono de prueba enviado (usa Izq/Der para cambiar, [X] para probar)."
-                                : "Audio port applied + test chime sent (Left/Right to switch, [X] to test chime).";
-                            if (view.daemonConnected) {
-                                ipcClient.sendCommand(ipc::makeCmdReloadConfig());
-                                ipcClient.sendCommand(ipc::makeCmdTestAudio());
-                            }
-                        } else {
-                            view.settingsNotice = saveErr;
+                        view.settingsNotice = view.uiSpanish
+                            ? "Tono de prueba enviado (Audio Auto: App + XMB + Juego)."
+                            : "Test chime sent (Auto Audio: UI + XMB + Game).";
+                        if (view.daemonConnected) {
+                            ipcClient.sendCommand(ipc::makeCmdTestAudio());
                         }
                     } else if (view.selectedSettingIdx == 4) {
                         constexpr StreamQualityPreset kPresets[4] = {

@@ -1826,7 +1826,7 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         const uint32_t partialAck[2] { kAudioAckFramesMagic, 256u };
         assert(send(c2, partialAck, sizeof(partialAck), 0) == sizeof(partialAck));
-        for (uint32_t seq = 2; seq <= 6; ++seq) {
+        for (uint32_t seq = 2; seq <= 7; ++seq) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             const uint32_t idle[2] { kAudioAckIdleMagic, seq };
             (void)send(c2, idle, sizeof(idle), MSG_NOSIGNAL);
@@ -2143,6 +2143,22 @@ int main() {
         assert(sawPsafOnConn1.load());
         assert(sawPsakOnConn2.load());
         assert(conn2StayedOpen.load());
+    }
+
+    // 26. daemonVersion IPC round-trip & legacy daemon empty default.
+    {
+        DaemonStateSnapshot s;
+        s.daveEnabled = true;
+        s.daemonVersion = kDaemonBuildVersion;
+        const auto j = ipc::makeEventStateSnapshot(s);
+        const auto parsed = ipc::parseStateSnapshot(j);
+        assert(parsed.daemonVersion == kDaemonBuildVersion);
+        assert(parsed.daveEnabled == true);
+
+        nlohmann::json legacy = j;
+        legacy.erase("daemon_version");
+        const auto parsedLegacy = ipc::parseStateSnapshot(legacy);
+        assert(parsedLegacy.daemonVersion.empty());
     }
 
     std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice, stream, chat-image, PRX & FTP regression tests passed!" << std::endl;

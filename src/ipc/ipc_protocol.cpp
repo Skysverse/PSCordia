@@ -72,6 +72,7 @@ nlohmann::json makeEventStateSnapshot(const DaemonStateSnapshot& s) {
         {"voice_status", static_cast<int>(s.voiceStatus)},
         {"dave_enabled", s.daveEnabled},
         {"dave_active", s.daveActive},
+        {"daemon_version", s.daemonVersion},
         {"mic_muted", s.micMuted},
         {"mic_rms", s.micRms},
         {"rx_rms", s.rxRms},
@@ -203,6 +204,7 @@ DaemonStateSnapshot parseStateSnapshot(const nlohmann::json& j) {
     s.voiceStatus = static_cast<VoiceStatus>(j.value("voice_status", 0));
     s.daveEnabled = j.value("dave_enabled", false);
     s.daveActive = j.value("dave_active", false);
+    s.daemonVersion = j.value("daemon_version", "");
     s.micMuted = j.value("mic_muted", false);
     s.micRms = j.value("mic_rms", 0.0f);
     s.rxRms = j.value("rx_rms", 0.0f);

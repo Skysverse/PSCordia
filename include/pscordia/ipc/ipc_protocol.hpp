@@ -11,6 +11,7 @@ namespace pscordia {
 
 constexpr const char* kIpcLoopbackHost = "127.0.0.1";
 constexpr uint16_t kDefaultIpcPort = 41907;
+constexpr const char* kDaemonBuildVersion = "1.6.2";
 
 struct DaemonStateSnapshot {
     bool configLoaded = false;
@@ -19,6 +20,7 @@ struct DaemonStateSnapshot {
     VoiceStatus voiceStatus = VoiceStatus::Disconnected;
     bool daveEnabled = false;
     bool daveActive = false;
+    std::string daemonVersion;
     bool micMuted = false;
     float micRms = 0.0f;
     float rxRms = 0.0f;
