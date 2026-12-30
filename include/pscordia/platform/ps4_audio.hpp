@@ -178,10 +178,11 @@ private:
     std::atomic<uint64_t> capLastOkUs_{0};
     std::atomic<uint64_t> capDroppedFrames_{0};
     std::atomic<uint32_t> capSampleRate_{16000};
-    std::atomic<int32_t> capWinLastErrRc_{0};
-    std::atomic<uint32_t> capWinMaxFailStreak_{0};
-    std::atomic<uint64_t> capWinErrCount_{0};
-    std::atomic<uint64_t> capWinMaxCallUs_{0};
+    mutable std::mutex capWinMutex_;
+    int32_t capWinLastErrRc_ = 0;
+    uint32_t capWinMaxFailStreak_ = 0;
+    uint64_t capWinErrCount_ = 0;
+    uint64_t capWinMaxCallUs_ = 0;
     std::atomic<int> testToneSamplesRemaining_{0};
     int testToneSamplePos_ = 0;
 

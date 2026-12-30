@@ -32,10 +32,16 @@ struct DaemonInstallSpec {
     std::string remotePluginsIni;
     std::string markerPath;
     std::string versionTag;
+    std::string instanceId;
     bool sendMtrw = true;
     bool sendChmod = true;
     int totalTimeoutSec = 45;
     int rollbackTimeoutSec = 10;
+};
+
+struct DaemonInstallReceipt {
+    std::string version;
+    std::string instanceId;
 };
 
 /**
@@ -49,7 +55,8 @@ struct DaemonInstallSpec {
  */
 bool installBundledDaemonViaGoldHenFtp(std::string& outMessage,
                                        bool spanish,
-                                       const std::atomic<bool>* cancelFlag = nullptr);
+                                       const std::atomic<bool>* cancelFlag = nullptr,
+                                       const std::string& installedOnInstanceId = "");
 
 /**
  * Parameterized transactional FTP installer used by both PS4 runtime and
@@ -72,6 +79,11 @@ bool probeDaemonInstalledViaGoldHenFtp(const char* titleId);
  * comments, and entries without duplicating.
  */
 std::string mergeGoldHenPluginsIni(const std::string& existingIni, const std::string& pluginPath);
+
+/**
+ * Reads the verified VERSION= and INSTANCE= receipt written by a successful daemon install.
+ */
+DaemonInstallReceipt readInstalledDaemonReceipt(const char* markerPath = "/data/pscordia/daemon_installed.txt");
 
 /**
  * Reads the verified VERSION= receipt written by a successful daemon install.

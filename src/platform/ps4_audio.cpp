@@ -567,10 +567,13 @@ bool Ps4Audio::init(int32_t userId,
     capLastOkUs_.store(0, std::memory_order_relaxed);
     capDroppedFrames_.store(0, std::memory_order_relaxed);
     capSampleRate_.store(16000, std::memory_order_relaxed);
-    capWinLastErrRc_.store(0, std::memory_order_relaxed);
-    capWinMaxFailStreak_.store(0, std::memory_order_relaxed);
-    capWinErrCount_.store(0, std::memory_order_relaxed);
-    capWinMaxCallUs_.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> wl(capWinMutex_);
+        capWinLastErrRc_ = 0;
+        capWinMaxFailStreak_ = 0;
+        capWinErrCount_ = 0;
+        capWinMaxCallUs_ = 0;
+    }
     {
         std::lock_guard<std::mutex> rq(relayQueueMutex_);
         relayPcmQueue_.clear();
@@ -911,10 +914,13 @@ Ps4Audio::CaptureDiag Ps4Audio::captureDiag() const {
     d.preGainRms = capPreGainRms_.load(std::memory_order_relaxed);
     d.postGainRms = micRms_.load(std::memory_order_relaxed);
     d.sampleRate = capSampleRate_.load(std::memory_order_relaxed);
-    d.winLastErrRc = capWinLastErrRc_.load(std::memory_order_relaxed);
-    d.winMaxFailStreak = capWinMaxFailStreak_.load(std::memory_order_relaxed);
-    d.winErrCount = capWinErrCount_.load(std::memory_order_relaxed);
-    d.winMaxCallUs = capWinMaxCallUs_.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> wl(capWinMutex_);
+        d.winLastErrRc = capWinLastErrRc_;
+        d.winMaxFailStreak = capWinMaxFailStreak_;
+        d.winErrCount = capWinErrCount_;
+        d.winMaxCallUs = capWinMaxCallUs_;
+    }
     d.blockedInCall = (d.lastEnterUs > d.lastReturnUs &&
                        nowUs >= d.lastEnterUs &&
                        (nowUs - d.lastEnterUs) > 500000ULL);
@@ -927,10 +933,17 @@ Ps4Audio::CaptureDiag Ps4Audio::captureDiag() const {
 
 Ps4Audio::CaptureDiag Ps4Audio::consumeCaptureDiagWindow() {
     CaptureDiag d = captureDiag();
-    d.winLastErrRc = capWinLastErrRc_.exchange(0, std::memory_order_relaxed);
-    d.winMaxFailStreak = capWinMaxFailStreak_.exchange(0, std::memory_order_relaxed);
-    d.winErrCount = capWinErrCount_.exchange(0, std::memory_order_relaxed);
-    d.winMaxCallUs = capWinMaxCallUs_.exchange(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> wl(capWinMutex_);
+        d.winLastErrRc = capWinLastErrRc_;
+        d.winMaxFailStreak = capWinMaxFailStreak_;
+        d.winErrCount = capWinErrCount_;
+        d.winMaxCallUs = capWinMaxCallUs_;
+        capWinLastErrRc_ = 0;
+        capWinMaxFailStreak_ = 0;
+        capWinErrCount_ = 0;
+        capWinMaxCallUs_ = 0;
+    }
     return d;
 }
 
@@ -962,23 +975,32 @@ void Ps4Audio::captureLoop() {
                 const int32_t rc = hwInInput(inHandle_, grain);
                 const uint64_t retUs = nowAudioUs();
                 const uint64_t callDurUs = (retUs >= enterUs) ? (retUs - enterUs) : 0ULL;
-                uint64_t prevMaxDur = capWinMaxCallUs_.load(std::memory_order_relaxed);
-                while (callDurUs > prevMaxDur &&
-                       !capWinMaxCallUs_.compare_exchange_weak(prevMaxDur, callDurUs, std::memory_order_relaxed)) {}
                 capLastReturnUs_.store(retUs, std::memory_order_relaxed);
                 capLastRc_.store(rc, std::memory_order_relaxed);
                 capCalls_.fetch_add(1, std::memory_order_relaxed);
                 if (rc < 0) {
                     const uint32_t newStreak = capFailStreak_.fetch_add(1, std::memory_order_relaxed) + 1u;
-                    capWinLastErrRc_.store(rc, std::memory_order_relaxed);
-                    capWinErrCount_.fetch_add(1, std::memory_order_relaxed);
-                    uint32_t prevMaxStreak = capWinMaxFailStreak_.load(std::memory_order_relaxed);
-                    while (newStreak > prevMaxStreak &&
-                           !capWinMaxFailStreak_.compare_exchange_weak(prevMaxStreak, newStreak, std::memory_order_relaxed)) {}
+                    {
+                        std::lock_guard<std::mutex> wl(capWinMutex_);
+                        if (callDurUs > capWinMaxCallUs_) {
+                            capWinMaxCallUs_ = callDurUs;
+                        }
+                        capWinLastErrRc_ = rc;
+                        ++capWinErrCount_;
+                        if (newStreak > capWinMaxFailStreak_) {
+                            capWinMaxFailStreak_ = newStreak;
+                        }
+                    }
                     micRms_.store(0.0f, std::memory_order_relaxed);
                     capPreGainRms_.store(0.0f, std::memory_order_relaxed);
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                     continue;
+                }
+                {
+                    std::lock_guard<std::mutex> wl(capWinMutex_);
+                    if (callDurUs > capWinMaxCallUs_) {
+                        capWinMaxCallUs_ = callDurUs;
+                    }
                 }
                 capFailStreak_.store(0, std::memory_order_relaxed);
                 capLastOkUs_.store(retUs, std::memory_order_relaxed);

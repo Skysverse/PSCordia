@@ -143,7 +143,11 @@ int main(int /*argc*/, char* /*argv*/[]) {
     uint64_t embeddedRetryBackoffMs = 1000;
 
     UiViewState view;
-    view.installedReceiptVersion = readInstalledDaemonReceiptVersion();
+    {
+        const DaemonInstallReceipt rec = readInstalledDaemonReceipt();
+        view.installedReceiptVersion = rec.version;
+        view.installedOnInstanceId = rec.instanceId;
+    }
     view.uiSpanish = (localCfg.uiLanguage == "es");
     view.uiTheme = localCfg.uiTheme;
     view.autoOpenStage = localCfg.autoOpenStage;
@@ -253,12 +257,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 finishedOk = installResultOk;
             }
             if (finishedOk) {
+                const DaemonInstallReceipt rec = readInstalledDaemonReceipt();
                 view.installPendingRestart = true;
                 view.installedDuringThisUiRun = true;
-                view.installedOnInstanceId = view.snapshot.daemonInstanceId;
+                view.installedReceiptVersion = rec.version.empty() ? view.installedReceiptVersion : rec.version;
+                view.installedOnInstanceId = rec.instanceId.empty() ? view.snapshot.daemonInstanceId : rec.instanceId;
                 view.daemonOutdated = false;
                 view.confirmDowngradeArmed = false;
-                view.installedReceiptVersion = readInstalledDaemonReceiptVersion();
             }
             view.settingsNotice = finishedMsg;
             installPhase.store(static_cast<int>(InstallPhase::Idle), std::memory_order_release);
@@ -353,6 +358,11 @@ int main(int /*argc*/, char* /*argv*/[]) {
                                 view.installedDuringThisUiRun = false;
                                 view.installedOnInstanceId.clear();
                             }
+                        } else if (!view.installedOnInstanceId.empty() &&
+                                   !view.snapshot.daemonInstanceId.empty() &&
+                                   view.snapshot.daemonInstanceId == view.installedOnInstanceId) {
+                            // Persisted receipt matches the currently running daemon instance across UI restarts.
+                            view.installPendingRestart = true;
                         } else if (verRel == DaemonVersionRelation::Same || verRel == DaemonVersionRelation::Newer) {
                             view.installPendingRestart = false;
                         } else if (!view.installedReceiptVersion.empty() &&
@@ -837,7 +847,8 @@ int main(int /*argc*/, char* /*argv*/[]) {
                                     ? "Instalando daemon via GoldHEN FTP..."
                                     : "Installing daemon via GoldHEN FTP...";
                                 const bool esCopy = view.uiSpanish;
-                                const bool started = installThread.start([&, esCopy]() {
+                                const std::string instIdCopy = view.snapshot.daemonInstanceId;
+                                const bool started = installThread.start([&, esCopy, instIdCopy]() {
                                     struct PhaseGuard {
                                         std::atomic<int>& phase;
                                         ~PhaseGuard() noexcept {
@@ -845,7 +856,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                                         }
                                     } guard{installPhase};
                                     std::string instMsg;
-                                    const bool ok = installBundledDaemonViaGoldHenFtp(instMsg, esCopy, &cancelInstall);
+                                    const bool ok = installBundledDaemonViaGoldHenFtp(instMsg, esCopy, &cancelInstall, instIdCopy);
                                     std::lock_guard<std::mutex> lk(installMsgMutex);
                                     installResultMsg = instMsg;
                                     installResultOk = ok;

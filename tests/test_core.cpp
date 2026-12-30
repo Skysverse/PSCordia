@@ -2242,6 +2242,8 @@ int main() {
             bool loseBinBakOnPromote = false;
             bool failRetrIniBak = false;
             std::string initialIniBak;
+            std::string concurrentCreateIniOnTmpStor;
+            std::string instanceId;
         };
 
         auto runTxCase = [&](const MockFtpCfg& cfg,
@@ -2348,6 +2350,10 @@ int main() {
                             {
                                 std::lock_guard<std::mutex> lk(fsMu);
                                 fs[p] = body;
+                                if (!cfg.concurrentCreateIniOnTmpStor.empty() &&
+                                    p.rfind("/data/GoldHEN/plugins.ini.psc_tmp_", 0) == 0) {
+                                    fs["/data/GoldHEN/plugins.ini"] = cfg.concurrentCreateIniOnTmpStor;
+                                }
                             }
                             sendLine("226 done");
                         } else if (line.rfind("RETR ", 0) == 0) {
@@ -2455,6 +2461,7 @@ int main() {
             spec.remotePluginsIni = "/data/GoldHEN/plugins.ini";
             spec.markerPath = markerPath;
             spec.versionTag = "1.6.2";
+            spec.instanceId = cfg.instanceId;
             spec.sendMtrw = false;
             spec.sendChmod = false;
             spec.totalTimeoutSec = 5;
@@ -2521,13 +2528,16 @@ int main() {
             runTxCase(cfg, false, true, ok, msg, fs, sawDele);
             assert(!ok && fs["/sys/eboot.bin"] == std::string(1024, 'O'));
         }
-        // 27g: Happy path WITHOUT PRX and WITH PRX -> truthful message & VERSION receipt.
+        // 27g: Happy path WITHOUT PRX and WITH PRX -> truthful message & VERSION/INSTANCE receipt.
         {
             MockFtpCfg cfg;
+            cfg.instanceId = "inst-27g-1";
             bool ok = false, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
             runTxCase(cfg, false, false, ok, msg, fs, sawDele);
             assert(ok && msg.find("Plugin") == std::string::npos);
-            assert(readInstalledDaemonReceiptVersion(markerPath.c_str()) == "1.6.2");
+            const DaemonInstallReceipt rec = readInstalledDaemonReceipt(markerPath.c_str());
+            assert(rec.version == "1.6.2");
+            assert(rec.instanceId == "inst-27g-1");
             assert(fs["/sys/eboot.bin"] == newBinData);
         }
         {
@@ -2611,6 +2621,16 @@ int main() {
             bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
             runTxCase(cfg, false, false, ok, msg, fs, sawDele);
             assert(!ok && !sawDele && fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+        }
+        // 27n: Concurrent creation of plugins.ini after initial missing probe -> aborts without overwriting!
+        {
+            const std::string foreignIni = "[default]\n/data/GoldHEN/plugins/concurrent_other.prx\n";
+            MockFtpCfg cfg; cfg.concurrentCreateIniOnTmpStor = foreignIni;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            assert(!ok);
+            assert(fs["/data/GoldHEN/plugins.ini"] == foreignIni);
+            assert(fs["/sys/eboot.bin"] == std::string(1024, 'O'));
         }
         unlink(locBin.c_str()); unlink(locSfo.c_str()); unlink(locPrx.c_str());
         unlink(markerPath.c_str()); rmdir(tmpDir.c_str());
@@ -3167,6 +3187,39 @@ int main() {
         nlohmann::json emptyVer = j; emptyVer["daemon_version"] = "";
         DaemonStateSnapshot pEmpty; assert(ipc::parseStateSnapshotSafe(emptyVer, pEmpty));
         assert(compareDaemonVersion(pEmpty, "1.6.2") == DaemonVersionRelation::Unknown);
+    }
+
+    // 32. VideoFrameServer::stop() with stalled receiver must return promptly (<400ms).
+    {
+        VideoFrameServer vs;
+        assert(vs.start(0));
+        const uint16_t vport = vs.boundPort();
+        assert(vport > 0);
+
+        const int stalledCli = socket(AF_INET, SOCK_STREAM, 0);
+        assert(stalledCli >= 0);
+        int smallRcv = 4096;
+        setsockopt(stalledCli, SOL_SOCKET, SO_RCVBUF, &smallRcv, sizeof(smallRcv));
+        sockaddr_in va {};
+        va.sin_family = AF_INET;
+        va.sin_port = htons(vport);
+        inet_pton(AF_INET, "127.0.0.1", &va.sin_addr);
+        assert(connect(stalledCli, reinterpret_cast<sockaddr*>(&va), sizeof(va)) == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+        // Saturate the stalled client's socket send buffer with 64 KiB packets.
+        std::vector<uint8_t> bigFrame(64u * 1024u, 0x42);
+        for (int i = 0; i < 40; ++i) {
+            vs.publishCompressedFrame(101u, bigFrame.data(), bigFrame.size());
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        vs.stop();
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        close(stalledCli);
+        assert(elapsedMs < 400);
     }
 
     std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice, stream, chat-image, PRX & FTP regression tests passed!" << std::endl;

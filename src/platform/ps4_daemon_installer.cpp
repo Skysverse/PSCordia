@@ -639,6 +639,9 @@ struct StagedSwap {
     size_t expectedSize = 0;
     uint64_t expectedHash = 0;
     bool checkOriginHash = false;
+    bool checkOriginExistence = false;
+    bool expectedInitialTargetExists = false;
+    bool expectedInitialBakExists = false;
     size_t originExpectedSize = 0;
     uint64_t originExpectedHash = 0;
     bool verifyFinalHash = false;
@@ -749,23 +752,31 @@ std::string mergeGoldHenPluginsIni(const std::string& existingIni, const std::st
     return out;
 }
 
-std::string readInstalledDaemonReceiptVersion(const char* markerPath) {
+DaemonInstallReceipt readInstalledDaemonReceipt(const char* markerPath) {
+    DaemonInstallReceipt rec;
     if (!markerPath || !*markerPath) {
-        return "";
+        return rec;
     }
     std::ifstream in(markerPath);
     if (!in.is_open()) {
-        return "";
+        return rec;
     }
     std::string line;
     while (std::getline(in, line)) {
         const std::string trimmed = trimWhitespace(line);
-        constexpr const char* kPrefix = "VERSION=";
-        if (trimmed.rfind(kPrefix, 0) == 0) {
-            return trimWhitespace(trimmed.substr(std::strlen(kPrefix)));
+        constexpr const char* kVerPrefix = "VERSION=";
+        constexpr const char* kInstPrefix = "INSTANCE=";
+        if (trimmed.rfind(kVerPrefix, 0) == 0) {
+            rec.version = trimWhitespace(trimmed.substr(std::strlen(kVerPrefix)));
+        } else if (trimmed.rfind(kInstPrefix, 0) == 0) {
+            rec.instanceId = trimWhitespace(trimmed.substr(std::strlen(kInstPrefix)));
         }
     }
-    return "";
+    return rec;
+}
+
+std::string readInstalledDaemonReceiptVersion(const char* markerPath) {
+    return readInstalledDaemonReceipt(markerPath).version;
 }
 
 FtpDownloadResult ftpDownloadFromLoopback(uint16_t port,
@@ -973,6 +984,9 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
             iniSwap.bakPath = iniBakPath;
             iniSwap.expectedSize = mergedIni.size();
             iniSwap.checkOriginHash = iniHadOrigin;
+            iniSwap.checkOriginExistence = true;
+            iniSwap.expectedInitialTargetExists = (iniState == RemoteProbeState::Present);
+            iniSwap.expectedInitialBakExists = (iniBakState == RemoteProbeState::Present);
             iniSwap.originExpectedSize = iniOriginSize;
             iniSwap.originExpectedHash = iniOriginHash;
             iniSwap.verifyFinalHash = true;
@@ -1028,8 +1042,13 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
         return h == expectedH;
     };
 
-    // Verify plugins.ini origin has NOT changed between initial read and swap (FTP-1).
+    // Verify plugins.ini existence & origin have NOT changed between initial read and swap (FTP-1).
     for (const auto& sw : swaps) {
+        if (sw.checkOriginExistence &&
+            (sw.hadOriginal != sw.expectedInitialTargetExists ||
+             sw.hadPreExistingBak != sw.expectedInitialBakExists)) {
+            return failBeforeSwap("Origin existence changed before promote for " + sw.target);
+        }
         if (!sw.checkOriginHash) {
             continue;
         }
@@ -1056,7 +1075,12 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
         }
     }
     if (hasPlugin && iniOriginFromBackupOnly && !updatePluginsIni) {
-        // Backup already contained our plugin entry while active plugins.ini was missing: restore it safely.
+        // Backup already contained our plugin entry while active plugins.ini was missing:
+        // verify active plugins.ini was NOT created concurrently before restoring backup.
+        size_t activeIniSz = 0;
+        if (ftpProbeRemote3(ctrlFd, spec.remotePluginsIni, activeIniSz, deadlineMs) != RemoteProbeState::MissingConfirmed) {
+            return failBeforeSwap("Active plugins.ini appeared or became ambiguous before backup restore");
+        }
         const std::string iniBakPath = spec.remotePluginsIni + ".psc_bak";
         if (!verifyRemoteFileHash(iniBakPath, iniOriginSize, iniOriginHash)) {
             return failBeforeSwap("plugins.ini.psc_bak changed before restore");
@@ -1280,6 +1304,9 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
             if (!spec.versionTag.empty()) {
                 marker << "VERSION=" << spec.versionTag << "\n";
             }
+            if (!spec.instanceId.empty()) {
+                marker << "INSTANCE=" << spec.instanceId << "\n";
+            }
             marker << "PSCD00002=" << binSize << "\n";
             if (hasPlugin) {
                 marker << "PRX=" << pluginSize << "\n";
@@ -1300,7 +1327,8 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
 
 bool installBundledDaemonViaGoldHenFtp(std::string& outMessage,
                                        bool spanish,
-                                       const std::atomic<bool>* cancelFlag) {
+                                       const std::atomic<bool>* cancelFlag,
+                                       const std::string& installedOnInstanceId) {
     size_t binSize = 0;
     size_t sfoSize = 0;
     if (!fileSizeOk(kBundledDaemonBin, 16u * 1024u, binSize) ||
@@ -1328,6 +1356,7 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage,
     spec.remotePluginsIni = kRemotePluginsIni;
     spec.markerPath = kDaemonInstalledMarkerPath;
     spec.versionTag = kDaemonBuildVersion;
+    spec.instanceId = installedOnInstanceId;
     spec.sendMtrw = true;
     spec.sendChmod = true;
     spec.totalTimeoutSec = 45;
