@@ -2385,7 +2385,8 @@ int main() {
                             if (dst == "/sys/eboot.bin.psc_bak" && cfg.dropBeforeBakRnto && !droppedOnce.exchange(true)) {
                                 break;  // Drop BEFORE moving target to backup.
                             }
-                            if (dst == "/sys/sce_sys/param.sfo" && cfg.rejectSfoPromote) {
+                            if (dst == "/sys/sce_sys/param.sfo" && cfg.rejectSfoPromote &&
+                                rnfrPath.find(".psc_tmp_") != std::string::npos) {
                                 sendLine("550 Rename rejected");
                                 continue;
                             }
