@@ -21,6 +21,13 @@ namespace pscordia {
 
 namespace {
 
+#ifndef PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO
+#define PS4_AUDIO_OUT_PARAM_FORMAT_S16_STEREO 1u
+#endif
+#ifndef PS4_AUDIO_IN_PORT_TYPE_VOICE
+#define PS4_AUDIO_IN_PORT_TYPE_VOICE 0u
+#endif
+
 constexpr int32_t kSystemUserId = 0xFF;
 constexpr uint32_t kMixToMainAttr = 0x00020000u;
 constexpr uint32_t kPortFullErr = 0x80260005u;
