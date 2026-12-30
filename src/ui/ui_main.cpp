@@ -129,12 +129,15 @@ int main(int /*argc*/, char* /*argv*/[]) {
     bool fgAudioActive = false;
     const uint64_t uiStartMs = SDL_GetTicks64();
 
-    // Async GoldHEN FTP installer state so the UI loop never freezes (FTP-3).
-    std::atomic<bool> installRunning{false};
-    std::atomic<bool> installDone{false};
+    // Single-phase async GoldHEN FTP installer state (THR-1 / UPD-2).
+    enum class InstallPhase : int { Idle = 0, Running = 1, Finished = 2 };
+    std::atomic<int> installPhase{static_cast<int>(InstallPhase::Idle)};
     std::mutex installMsgMutex;
     std::string installResultMsg;
+    bool installResultOk = false;
     LargeStackThread installThread;
+
+    uint64_t nextFgAudioRetryMs = 0;
 
     UiViewState view;
     view.uiSpanish = (localCfg.uiLanguage == "es");
@@ -148,8 +151,6 @@ int main(int /*argc*/, char* /*argv*/[]) {
     bool wasConnected = false;
     bool triedDaemonLaunch = false;
     bool pendingConfigReload = false;
-    bool receivedInitialSnapshot = false;
-    bool triedAutoDaemonUpdate = false;
 
     enum class ImeTarget {
         None,
@@ -237,12 +238,23 @@ int main(int /*argc*/, char* /*argv*/[]) {
             }
         }
 
-        if (installDone.exchange(false, std::memory_order_acq_rel)) {
+        if (installPhase.load(std::memory_order_acquire) == static_cast<int>(InstallPhase::Finished)) {
             if (installThread.joinable()) {
                 installThread.join();
             }
-            std::lock_guard<std::mutex> lk(installMsgMutex);
-            view.settingsNotice = installResultMsg;
+            std::string finishedMsg;
+            bool finishedOk = false;
+            {
+                std::lock_guard<std::mutex> lk(installMsgMutex);
+                finishedMsg = installResultMsg;
+                finishedOk = installResultOk;
+            }
+            if (finishedOk) {
+                view.installPendingRestart = true;
+                view.daemonOutdated = false;
+            }
+            view.settingsNotice = finishedMsg;
+            installPhase.store(static_cast<int>(InstallPhase::Idle), std::memory_order_release);
         }
 
         const uint64_t nowMs = SDL_GetTicks64();
@@ -257,22 +269,27 @@ int main(int /*argc*/, char* /*argv*/[]) {
             embeddedDaemon.start(sys.userId(), true, true);
         }
         view.daemonConnected = ipcClient.isConnected();
-        view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning();
-        if (!view.daemonIsExternal || !view.daemonConnected) {
+        if (!view.daemonConnected) {
+            view.hasValidSnapshot = false;
             view.daemonOutdated = false;
         }
-        if (view.daemonIsExternal && !fgAudioActive) {
+        view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning() &&
+                                (!view.hasValidSnapshot || !view.snapshot.isEmbedded);
+        if (view.daemonIsExternal && !fgAudioActive && nowMs >= nextFgAudioRetryMs) {
             if (fgAudio.init(sys.userId(), makeUiRelayAudioCfg(localCfg.audio), false, false) &&
                 fgAudio.waitForOutputReady(250)) {
                 audioClient.setActive(true, &fgAudio, kDefaultAudioBridgePort);
                 fgAudioActive = true;
+                nextFgAudioRetryMs = 0;
             } else {
                 fgAudio.shutdown();
+                nextFgAudioRetryMs = nowMs + 1000u;
             }
         } else if (!view.daemonIsExternal && fgAudioActive) {
             audioClient.setActive(false, nullptr);
             fgAudio.shutdown();
             fgAudioActive = false;
+            nextFgAudioRetryMs = 0;
         }
 
         if (view.daemonConnected && !wasConnected) {
@@ -289,40 +306,21 @@ int main(int /*argc*/, char* /*argv*/[]) {
         while (ipcClient.popEvent(ipcEv)) {
             const std::string evName = ipcEv.value("event", "");
             if (evName == "state_snapshot") {
-                view.snapshot = ipc::parseStateSnapshot(ipcEv);
-                receivedInitialSnapshot = true;
-                view.daemonOutdated = view.daemonIsExternal && view.daemonConnected &&
-                                      (view.snapshot.daemonVersion != kDaemonBuildVersion);
-                view.bannerError.clear();
-                if (view.snapshot.voiceStatus == VoiceStatus::Connected && view.autoOpenStage) {
-                    view.voiceStageMode = true;
-                }
-                if (receivedInitialSnapshot && view.daemonOutdated && !triedAutoDaemonUpdate &&
-                    !installRunning.load(std::memory_order_acquire)) {
-                    triedAutoDaemonUpdate = true;
-                    if (installThread.joinable()) {
-                        installThread.join();
-                    }
-                    installRunning.store(true, std::memory_order_release);
-                    installDone.store(false, std::memory_order_release);
-                    const bool esCopy = view.uiSpanish;
-                    const bool started = installThread.start([&, esCopy]() {
-                        std::string instMsg;
-                        const bool ok = installBundledDaemonViaGoldHenFtp(instMsg, esCopy);
-                        if (ok) {
-                            instMsg = esCopy
-                                ? "Daemon actualizado automaticamente — reinicia la PS4 para aplicar."
-                                : "Auto-updated Daemon + PRX — restart PS4 to apply.";
-                        }
-                        {
-                            std::lock_guard<std::mutex> lk(installMsgMutex);
-                            installResultMsg = instMsg;
-                        }
-                        installRunning.store(false, std::memory_order_release);
-                        installDone.store(true, std::memory_order_release);
-                    }, 256u * 1024u);
-                    if (!started) {
-                        installRunning.store(false, std::memory_order_release);
+                DaemonStateSnapshot parsedSnap;
+                if (ipc::parseStateSnapshotSafe(ipcEv, parsedSnap)) {
+                    view.snapshot = std::move(parsedSnap);
+                    view.hasValidSnapshot = true;
+                    view.daemonIsExternal = view.daemonConnected && !embeddedDaemon.isRunning() && !view.snapshot.isEmbedded;
+                    const DaemonVersionRelation verRel =
+                        ipc::compareDaemonVersion(view.snapshot.daemonVersion, kDaemonBuildVersion);
+                    // Notice-only update detection (UPD-1 / FTP-1): warn on Older/Legacy external daemon,
+                    // never silently downgrade Newer or write automatically without user consent.
+                    view.daemonOutdated = view.daemonIsExternal && !view.installPendingRestart &&
+                                          (verRel == DaemonVersionRelation::Older ||
+                                           verRel == DaemonVersionRelation::Legacy);
+                    view.bannerError.clear();
+                    if (view.snapshot.voiceStatus == VoiceStatus::Connected && view.autoOpenStage) {
+                        view.voiceStageMode = true;
                     }
                 }
             } else if (evName == "gateway_status") {
@@ -567,7 +565,10 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 view.showLogOverlay = false;
                 view.showStreamOverlay = false;
                 view.showSettingsOverlay = !view.showSettingsOverlay;
-                view.settingsNotice.clear();
+                if (!view.installPendingRestart &&
+                    installPhase.load(std::memory_order_acquire) == static_cast<int>(InstallPhase::Idle)) {
+                    view.settingsNotice.clear();
+                }
             }
             if (pad.justPressed(PadButton::R3) && !view.spotlightMode) {
                 if (view.showQrLoginOverlay) {
@@ -681,12 +682,16 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     } else if (view.selectedSettingIdx == 2) {
                         view.autoOpenStage = !view.autoOpenStage;
                         localCfg.autoOpenStage = view.autoOpenStage;
-                    } else if (view.selectedSettingIdx == 3) {
-                        view.settingsNotice = view.uiSpanish
-                            ? "Tono de prueba enviado (Audio Auto: App + XMB + Juego)."
-                            : "Test chime sent (Auto Audio: UI + XMB + Game).";
+                    } else if (view.selectedSettingIdx == 3 && pad.justPressed(PadButton::Cross)) {
                         if (view.daemonConnected) {
                             ipcClient.sendCommand(ipc::makeCmdTestAudio());
+                            view.settingsNotice = view.uiSpanish
+                                ? "Tono de prueba enviado (Audio Auto: App + XMB + Juego)."
+                                : "Test chime sent (Auto Audio: UI + XMB + Game).";
+                        } else {
+                            view.settingsNotice = view.uiSpanish
+                                ? "Daemon desconectado — no se pudo enviar el tono."
+                                : "Daemon disconnected — could not send test chime.";
                         }
                     } else if (view.selectedSettingIdx == 4) {
                         constexpr StreamQualityPreset kPresets[4] = {
@@ -746,28 +751,44 @@ int main(int /*argc*/, char* /*argv*/[]) {
                     } else if (view.selectedSettingIdx == 7 && pad.justPressed(PadButton::Cross)) {
                         openQrLogin();
                     } else if (view.selectedSettingIdx == 8 && pad.justPressed(PadButton::Cross)) {
-                        if (!installRunning.load(std::memory_order_acquire)) {
+                        int expectedIdle = static_cast<int>(InstallPhase::Idle);
+                        if (installPhase.compare_exchange_strong(
+                                expectedIdle, static_cast<int>(InstallPhase::Running),
+                                std::memory_order_acq_rel)) {
                             if (installThread.joinable()) {
                                 installThread.join();
                             }
-                            installRunning.store(true, std::memory_order_release);
-                            installDone.store(false, std::memory_order_release);
+                            {
+                                std::lock_guard<std::mutex> lk(installMsgMutex);
+                                installResultMsg = view.uiSpanish
+                                    ? "Error inesperado durante la instalacion."
+                                    : "Unexpected error during installation.";
+                                installResultOk = false;
+                            }
                             view.settingsNotice = view.uiSpanish
                                 ? "Instalando daemon + plugin via GoldHEN FTP..."
                                 : "Installing daemon + plugin via GoldHEN FTP...";
                             const bool esCopy = view.uiSpanish;
                             const bool started = installThread.start([&, esCopy]() {
+                                struct PhaseGuard {
+                                    std::atomic<int>& phase;
+                                    ~PhaseGuard() noexcept {
+                                        phase.store(static_cast<int>(InstallPhase::Finished), std::memory_order_release);
+                                    }
+                                } guard{installPhase};
                                 std::string instMsg;
-                                (void)installBundledDaemonViaGoldHenFtp(instMsg, esCopy);
-                                {
-                                    std::lock_guard<std::mutex> lk(installMsgMutex);
-                                    installResultMsg = instMsg;
+                                const bool ok = installBundledDaemonViaGoldHenFtp(instMsg, esCopy);
+                                if (ok) {
+                                    instMsg = esCopy
+                                        ? "Daemon + PRX actualizados — reinicia la PS4 para aplicar."
+                                        : "Daemon + PRX updated — restart PS4 to apply.";
                                 }
-                                installRunning.store(false, std::memory_order_release);
-                                installDone.store(true, std::memory_order_release);
+                                std::lock_guard<std::mutex> lk(installMsgMutex);
+                                installResultMsg = instMsg;
+                                installResultOk = ok;
                             }, 256u * 1024u);
                             if (!started) {
-                                installRunning.store(false, std::memory_order_release);
+                                installPhase.store(static_cast<int>(InstallPhase::Idle), std::memory_order_release);
                                 view.settingsNotice = view.uiSpanish
                                     ? "No se pudo iniciar el hilo del instalador."
                                     : "Failed to start installer thread.";

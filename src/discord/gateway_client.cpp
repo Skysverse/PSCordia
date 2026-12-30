@@ -475,8 +475,7 @@ struct GatewaySaxExtractor {
             }
             curProfile = Profile{};
         } else if (done == Ctx::DGuildChannelItem) {
-            if (!curChan.id.empty() && (curChan.isTextLike() || curChan.isVoiceLike()) &&
-                curChan.name != "__hidden__") {
+            if (isVisibleGuildChannel(curChan)) {
                 if (curChan.name.empty()) {
                     curChan.name = "canal";
                 }
@@ -1053,7 +1052,7 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
                             c.name = ch.value("name", "canal");
                             c.type = static_cast<ChannelType>(ch.value("type", -1));
                             c.position = ch.value("position", 0);
-                            if (!c.id.empty() && (c.isTextLike() || c.isVoiceLike())) {
+                            if (isVisibleGuildChannel(c)) {
                                 gChans.push_back(std::move(c));
                             }
                         }
@@ -1236,7 +1235,7 @@ void GatewayClient::handlePayload(const std::vector<uint8_t>& rawPayload) {
                 c.name = ch.value("name", "canal");
                 c.type = static_cast<ChannelType>(ch.value("type", -1));
                 c.position = ch.value("position", 0);
-                if (!c.id.empty() && (c.isTextLike() || c.isVoiceLike())) {
+                if (isVisibleGuildChannel(c)) {
                     gChans.push_back(std::move(c));
                 }
             }

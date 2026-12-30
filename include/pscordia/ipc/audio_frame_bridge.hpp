@@ -17,9 +17,9 @@ constexpr uint32_t kAudioPacketMagic = 0x50534155u;      // "PSAU"
 constexpr uint32_t kAudioAckMagic = 0x5053414Bu;         // "PSAK" (legacy accepted AudioOut progress)
 constexpr uint32_t kAudioAckFramesMagic = 0x46415350u;   // "PSAF" (cumulative played real frames)
 constexpr uint32_t kAudioAckIdleMagic = 0x49415350u;     // "PSAI" (silence liveness only)
-constexpr uint64_t kAudioAckLeaseTimeoutUs = 90000ULL;   // 90 ms internal lease (<100 ms handoff)
+constexpr uint64_t kAudioAckLeaseTimeoutUs = 80000ULL;   // 80 ms internal lease (<=95 ms incl. daemon grain)
 constexpr uint64_t kMaxAudioGrainAgeUs = 45000ULL;
-constexpr int64_t kAudioAckLeaseTimeoutMs = 90;
+constexpr int64_t kAudioAckLeaseTimeoutMs = 80;
 
 /**
  * Localhost TCP relay for forwarding mixed 48 kHz stereo PCM grains from the

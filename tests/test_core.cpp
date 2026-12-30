@@ -916,7 +916,7 @@ int main() {
         inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
         assert(connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
 
-        // (a) Repeated PSAI counter must NOT renew lease past 90ms.
+        // (a) Repeated PSAI counter must NOT renew lease past 80ms.
         const uint32_t psai1[2] { kAudioAckIdleMagic, 1u };
         assert(send(cfd, psai1, sizeof(psai1), 0) == static_cast<ssize_t>(sizeof(psai1)));
         for (int i = 0; i < 40 && !srv.hasClient(); ++i) {
@@ -926,7 +926,7 @@ int main() {
         gFakeClockUs.fetch_add(50000ULL, std::memory_order_acq_rel);
         assert(send(cfd, psai1, sizeof(psai1), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(psai1)));
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        gFakeClockUs.fetch_add(45000ULL, std::memory_order_acq_rel); // total 95ms > 90ms
+        gFakeClockUs.fetch_add(35000ULL, std::memory_order_acq_rel); // total 85ms > 80ms
         for (int i = 0; i < 40 && srv.hasClient(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -952,11 +952,11 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         assert(srv.hasClient());
 
-        // (c) Repeated PSAK=0 with queued PCM expires at +90ms from wrapZero (2150000us).
+        // (c) Repeated PSAK=0 with queued PCM expires at +80ms from wrapZero (2140000us).
         std::vector<int16_t> pcm(256u * 2u, 2222);
         srv.publishStereoGrain(pcm.data(), 256u);
         assert(send(cfd2, wrapZero, sizeof(wrapZero), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(wrapZero)));
-        gFakeClockUs.store(2152000ULL, std::memory_order_release);
+        gFakeClockUs.store(2142000ULL, std::memory_order_release);
         for (int i = 0; i < 40 && srv.hasClient(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -1813,26 +1813,36 @@ int main() {
         assert(srv.hasClient());
         assert(srv.activeGeneration() == gen1);
 
-        // Valid handshake on c2 promotes c2 to owner (gen2) and closes c1.
+        // REL-3: stray PSAI candidate must NOT evict healthy active owner c1 (gen1).
         assert(send(c2, psai1, sizeof(psai1), 0) == sizeof(psai1));
-        for (int i = 0; i < 40 && srv.activeGeneration() == gen1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        assert(srv.activeGeneration() == 2u);
-        close(c1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        assert(srv.hasClient());
+        assert(srv.activeGeneration() == gen1);
+        close(c2);
 
-        // AUD-5: 2 non-zero PSAU (512 frames), 1 partial PSAF(256), then 5 increasing PSAI -> expires at 75ms.
+        // Once c1 disconnects, a new candidate c3 promotes cleanly to gen2.
+        close(c1);
+        for (int i = 0; i < 40 && srv.hasClient(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(!srv.hasClient());
+        const int c3 = dial();
+        assert(send(c3, psai1, sizeof(psai1), 0) == sizeof(psai1));
+        for (int i = 0; i < 40 && srv.activeGeneration() != 2u; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        assert(srv.activeGeneration() == 2u);
+
+        // AUD-5: 2 non-zero PSAU (512 frames), 1 partial PSAF(256), then 5 increasing PSAI -> expires at 80ms.
         std::vector<int16_t> nz(256u * 2u, 500);
         assert(srv.publishStereoGrain(nz.data(), 256u));
         assert(srv.publishStereoGrain(nz.data(), 256u));
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         const uint32_t partialAck[2] { kAudioAckFramesMagic, 256u };
-        assert(send(c2, partialAck, sizeof(partialAck), 0) == sizeof(partialAck));
+        assert(send(c3, partialAck, sizeof(partialAck), 0) == sizeof(partialAck));
         for (uint32_t seq = 2; seq <= 7; ++seq) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             const uint32_t idle[2] { kAudioAckIdleMagic, seq };
-            (void)send(c2, idle, sizeof(idle), MSG_NOSIGNAL);
+            (void)send(c3, idle, sizeof(idle), MSG_NOSIGNAL);
         }
         assert(!srv.hasClient());
-        close(c2);
+        close(c3);
         const auto ring = srv.snapshotDiagRing();
         assert(!ring.empty());
         srv.stop();
@@ -2145,20 +2155,54 @@ int main() {
         assert(conn2StayedOpen.load());
     }
 
-    // 26. daemonVersion IPC round-trip & legacy daemon empty default.
+    // 26. SemVer compareDaemonVersion (UPD-1), safe JSON parse (IPC-1) & isVisibleGuildChannel (CH-1).
     {
+        using ipc::compareDaemonVersion;
+        assert(compareDaemonVersion("") == DaemonVersionRelation::Legacy);
+        assert(compareDaemonVersion("1.6.1", "1.6.2") == DaemonVersionRelation::Older);
+        assert(compareDaemonVersion("1.6.2", "1.6.2") == DaemonVersionRelation::Same);
+        assert(compareDaemonVersion("1.7.0", "1.6.2") == DaemonVersionRelation::Newer);
+        assert(compareDaemonVersion("1.6", "1.6.2") == DaemonVersionRelation::Unknown);
+        assert(compareDaemonVersion("1.6.2-beta", "1.6.2") == DaemonVersionRelation::Unknown);
+        assert(compareDaemonVersion("abc", "1.6.2") == DaemonVersionRelation::Unknown);
+
         DaemonStateSnapshot s;
         s.daveEnabled = true;
+        s.isEmbedded = true;
         s.daemonVersion = kDaemonBuildVersion;
         const auto j = ipc::makeEventStateSnapshot(s);
-        const auto parsed = ipc::parseStateSnapshot(j);
+        DaemonStateSnapshot parsed;
+        assert(ipc::parseStateSnapshotSafe(j, parsed));
         assert(parsed.daemonVersion == kDaemonBuildVersion);
         assert(parsed.daveEnabled == true);
+        assert(parsed.isEmbedded == true);
 
         nlohmann::json legacy = j;
         legacy.erase("daemon_version");
-        const auto parsedLegacy = ipc::parseStateSnapshot(legacy);
+        DaemonStateSnapshot parsedLegacy;
+        assert(ipc::parseStateSnapshotSafe(legacy, parsedLegacy));
         assert(parsedLegacy.daemonVersion.empty());
+
+        // Malformed types (null / integer) must NEVER throw nlohmann::json::type_error.302 (IPC-1).
+        nlohmann::json badNull = j;
+        badNull["daemon_version"] = nullptr;
+        DaemonStateSnapshot parsedNull;
+        assert(ipc::parseStateSnapshotSafe(badNull, parsedNull));
+        assert(parsedNull.daemonVersion.empty());
+
+        nlohmann::json badInt = j;
+        badInt["daemon_version"] = 123;
+        DaemonStateSnapshot parsedInt;
+        assert(ipc::parseStateSnapshotSafe(badInt, parsedInt));
+        assert(parsedInt.daemonVersion.empty());
+
+        // CH-1 unified channel visibility predicate.
+        Channel vis{"1", "g", "general", ChannelType::GuildText, 0};
+        Channel hid{"2", "g", "__hidden__", ChannelType::GuildText, 1};
+        Channel vc{"3", "g", "Voice", ChannelType::GuildVoice, 2};
+        assert(isVisibleGuildChannel(vis));
+        assert(!isVisibleGuildChannel(hid));
+        assert(isVisibleGuildChannel(vc));
     }
 
     std::cout << "PSCordia core, IPC, TLS, audio relay, DAVE, capture, voice, stream, chat-image, PRX & FTP regression tests passed!" << std::endl;

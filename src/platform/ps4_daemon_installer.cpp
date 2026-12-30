@@ -471,13 +471,37 @@ void ftpDeleteBestEffort(int ctrlFd, const std::string& path, int64_t deadlineMs
     (void)sendFtpCmd(ctrlFd, "DELE " + path, code, reply, deadlineMs);
 }
 
+bool ftpProbeRemote(int ctrlFd,
+                    const std::string& remotePath,
+                    bool& outExists,
+                    size_t& outSize,
+                    int64_t deadlineMs) {
+    outExists = false;
+    outSize = 0;
+    int code = 0;
+    std::string reply;
+    const bool ok = ftpQuerySize(ctrlFd, remotePath, outExists, outSize, code, reply, deadlineMs);
+    if (ok && code == 213) {
+        return true;
+    }
+    if (code == 550) {
+        outExists = false;
+        outSize = 0;
+        return true;
+    }
+    return false;
+}
+
 struct StagedSwap {
     std::string target;
     std::string tmpPath;
     std::string bakPath;
+    size_t expectedSize = 0;
     bool hadOriginal = false;
     bool movedToBak = false;
+    bool bakUncertain = false;
     bool promoted = false;
+    bool promoteUncertain = false;
 };
 
 }  // namespace
@@ -669,8 +693,8 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish) {
     // Stage daemon files into .psc_tmp first (FTP-2).
     const std::string daemonBinTarget = "/system/vsh/app/PSCD00002/eboot.bin";
     const std::string daemonSfoTarget = "/system/vsh/app/PSCD00002/sce_sys/param.sfo";
-    swaps.push_back(StagedSwap{daemonBinTarget, daemonBinTarget + ".psc_tmp", daemonBinTarget + ".psc_bak"});
-    swaps.push_back(StagedSwap{daemonSfoTarget, daemonSfoTarget + ".psc_tmp", daemonSfoTarget + ".psc_bak"});
+    swaps.push_back(StagedSwap{daemonBinTarget, daemonBinTarget + ".psc_tmp", daemonBinTarget + ".psc_bak", binSize});
+    swaps.push_back(StagedSwap{daemonSfoTarget, daemonSfoTarget + ".psc_tmp", daemonSfoTarget + ".psc_bak", sfoSize});
 
     std::string upErr;
     if (!uploadFileViaFtp(ctrlFd, kBundledDaemonBin, binSize, swaps[0].tmpPath, deadlineMs, upErr)) {
@@ -705,60 +729,151 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage, bool spanish) {
         updatePluginsIni = (iniDl.status == FtpDownloadStatus::MissingConfirmed) || (mergedIni != existingIni);
 
         const std::string prxTarget = kInstalledAudioPluginPath;
-        swaps.push_back(StagedSwap{prxTarget, prxTarget + ".psc_tmp", prxTarget + ".psc_bak"});
+        swaps.push_back(StagedSwap{prxTarget, prxTarget + ".psc_tmp", prxTarget + ".psc_bak", pluginSize});
         if (!uploadFileViaFtp(ctrlFd, kBundledPluginBin, pluginSize, swaps.back().tmpPath, deadlineMs, upErr)) {
             return fail(upErr);
         }
         if (updatePluginsIni) {
             const std::string iniTarget = kRemotePluginsIni;
-            swaps.push_back(StagedSwap{iniTarget, iniTarget + ".psc_tmp", iniTarget + ".psc_bak"});
+            swaps.push_back(StagedSwap{iniTarget, iniTarget + ".psc_tmp", iniTarget + ".psc_bak", mergedIni.size()});
             if (!uploadMemoryViaFtp(ctrlFd, mergedIni, swaps.back().tmpPath, deadlineMs, upErr)) {
                 return fail(upErr);
             }
         }
     }
 
-    // Checked backup + promote + reverse rollback on any failure (FTP-2).
+    // Verify every staged .psc_tmp matches expected size BEFORE touching any target (FTP-1).
+    for (const auto& sw : swaps) {
+        bool tmpExists = false;
+        size_t tmpSz = 0;
+        if (!ftpProbeRemote(ctrlFd, sw.tmpPath, tmpExists, tmpSz, deadlineMs) ||
+            !tmpExists || tmpSz != sw.expectedSize) {
+            return fail("Staged temp verification failed for " + sw.tmpPath);
+        }
+    }
+
+    // Checked backup + promote + reconciling rollback on indeterminate/failed state (FTP-1 / FTP-2).
     bool swapFailed = false;
     std::string swapErr;
     for (auto& sw : swaps) {
-        ftpDeleteBestEffort(ctrlFd, sw.bakPath, deadlineMs);
         bool hasOrig = false;
         size_t origSz = 0;
-        int sc = 0;
-        std::string sr;
-        if (ftpQuerySize(ctrlFd, sw.target, hasOrig, origSz, sc, sr, deadlineMs) && hasOrig) {
-            sw.hadOriginal = true;
-            if (!ftpRenameChecked(ctrlFd, sw.target, sw.bakPath, deadlineMs)) {
+        if (!ftpProbeRemote(ctrlFd, sw.target, hasOrig, origSz, deadlineMs)) {
+            swapFailed = true;
+            swapErr = "Indeterminate target state for " + sw.target;
+            break;
+        }
+        bool hasBak = false;
+        size_t bakSz = 0;
+        if (!ftpProbeRemote(ctrlFd, sw.bakPath, hasBak, bakSz, deadlineMs)) {
+            swapFailed = true;
+            swapErr = "Indeterminate backup state for " + sw.bakPath;
+            break;
+        }
+        if (!hasOrig && hasBak) {
+            // Prior install may have been interrupted mid-swap: preserve and restore backup first.
+            if (!ftpRenameChecked(ctrlFd, sw.bakPath, sw.target, deadlineMs)) {
                 swapFailed = true;
-                swapErr = "Backup rename failed for " + sw.target;
+                swapErr = "Existing backup could not be restored for " + sw.target;
+                break;
+            }
+            hasOrig = true;
+            hasBak = false;
+        }
+        if (hasOrig) {
+            sw.hadOriginal = true;
+            if (hasBak) {
+                ftpDeleteBestEffort(ctrlFd, sw.bakPath, deadlineMs);
+            }
+            if (!ftpRenameChecked(ctrlFd, sw.target, sw.bakPath, deadlineMs)) {
+                sw.bakUncertain = true;
+                swapFailed = true;
+                swapErr = "Backup rename failed/uncertain for " + sw.target;
                 break;
             }
             sw.movedToBak = true;
         }
         if (!ftpRenameChecked(ctrlFd, sw.tmpPath, sw.target, deadlineMs)) {
+            sw.promoteUncertain = true;
             swapFailed = true;
-            swapErr = "Promote rename failed for " + sw.target;
+            swapErr = "Promote rename failed/uncertain for " + sw.target;
             break;
         }
         sw.promoted = true;
     }
 
     if (swapFailed) {
+        const int64_t rbDeadline = nowMonotonicMs() + 10000LL;
+        int rbFd = ctrlFd;
+        bool rbReconnected = false;
+        auto probeOrReconnect = [&](const std::string& p, bool& exists, size_t& sz) -> bool {
+            if (ftpProbeRemote(rbFd, p, exists, sz, rbDeadline)) {
+                return true;
+            }
+            if (!rbReconnected) {
+                rbReconnected = true;
+                const int newFd = connectLoopback(2121, 5);
+                if (newFd >= 0) {
+                    std::string rbLoginErr;
+                    if (ftpLogin(newFd, rbDeadline, rbLoginErr)) {
+                        int rc = 0;
+                        std::string rr;
+                        (void)sendFtpCmd(newFd, "MTRW", rc, rr, rbDeadline);
+                        (void)sendFtpCmd(newFd, "TYPE I", rc, rr, rbDeadline);
+                        close(rbFd);
+                        rbFd = newFd;
+                        return ftpProbeRemote(rbFd, p, exists, sz, rbDeadline);
+                    }
+                    close(newFd);
+                }
+            }
+            return false;
+        };
+
+        bool allVerified = true;
         for (size_t i = swaps.size(); i > 0; --i) {
             const auto& sw = swaps[i - 1];
-            if (sw.promoted) {
-                ftpDeleteBestEffort(ctrlFd, sw.target, deadlineMs);
+            bool targetExists = false;
+            size_t targetSz = 0;
+            bool bakExists = false;
+            size_t bakSz = 0;
+            const bool tOk = probeOrReconnect(sw.target, targetExists, targetSz);
+            const bool bOk = probeOrReconnect(sw.bakPath, bakExists, bakSz);
+            if (!tOk || !bOk) {
+                allVerified = false;
+                continue;
             }
-            if (sw.movedToBak && sw.hadOriginal) {
-                (void)ftpRenameChecked(ctrlFd, sw.bakPath, sw.target, deadlineMs);
+            if (bakExists && (sw.promoted || sw.promoteUncertain || !targetExists || sw.bakUncertain)) {
+                if (targetExists && (sw.promoted || sw.promoteUncertain)) {
+                    ftpDeleteBestEffort(rbFd, sw.target, rbDeadline);
+                }
+                if (!ftpRenameChecked(rbFd, sw.bakPath, sw.target, rbDeadline)) {
+                    allVerified = false;
+                }
+            } else if ((sw.promoted || sw.promoteUncertain) && !sw.hadOriginal && targetExists) {
+                ftpDeleteBestEffort(rbFd, sw.target, rbDeadline);
             }
-            ftpDeleteBestEffort(ctrlFd, sw.tmpPath, deadlineMs);
+            ftpDeleteBestEffort(rbFd, sw.tmpPath, rbDeadline);
         }
-        (void)sendFtpCmd(ctrlFd, "QUIT", code, reply, deadlineMs);
-        close(ctrlFd);
-        outMessage = swapErr;
-        PSC_LOG_ERROR("DMN-INST", "Rolled back install after error: " + swapErr);
+
+        for (const auto& sw : swaps) {
+            if (sw.hadOriginal) {
+                bool exists = false;
+                size_t sz = 0;
+                if (!probeOrReconnect(sw.target, exists, sz) || !exists) {
+                    allVerified = false;
+                }
+            }
+        }
+
+        (void)sendFtpCmd(rbFd, "QUIT", code, reply, rbDeadline);
+        close(rbFd);
+        outMessage = allVerified
+            ? (swapErr + " (rollback verified)")
+            : (swapErr + " (rollback INCOMPLETE — reinstall required)");
+        PSC_LOG_ERROR("DMN-INST", allVerified
+            ? ("Rolled back install verified after error: " + swapErr)
+            : ("Rollback incomplete — reinstall required: " + swapErr));
         return false;
     }
 

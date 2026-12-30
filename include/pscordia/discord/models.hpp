@@ -75,6 +75,10 @@ struct Channel {
     }
 };
 
+inline bool isVisibleGuildChannel(const Channel& c) {
+    return !c.id.empty() && (c.isTextLike() || c.isVoiceLike()) && c.name != "__hidden__";
+}
+
 static constexpr size_t kMaxAttachmentsPerMessage = 4;
 static constexpr size_t kMaxAttachmentUrlLen = 1024;
 

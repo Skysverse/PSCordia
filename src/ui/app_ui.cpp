@@ -1240,13 +1240,17 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
         { "Discord Account Login (Email / Wi-Fi QR)", "Iniciar sesion Discord (Correo / Wi-Fi QR)",
           tr(es, "Press [X]", "Pulsa [X]"), 1 },
         { "Background Daemon + In-Game Audio Plugin", "Daemon 2do Plano + Plugin Audio In-Game",
-          state.daemonIsExternal
-              ? (!state.snapshot.daveEnabled
-                    ? tr(es, "NO DAVE! [X] Update", "SIN DAVE! [X] Actualizar")
-                    : (state.daemonOutdated
-                          ? tr(es, "OUTDATED! [X] Update", "DESACTUALIZADO! [X] Actualizar")
-                          : tr(es, "Active — [X] Update", "Activo — [X] Actualizar")))
-              : tr(es, "[X] Install (GoldHEN FTP)", "[X] Instalar (FTP GoldHEN)"),
+          state.installPendingRestart
+              ? tr(es, "Updated! Restart PS4", "Actualizado! Reinicia PS4")
+              : (state.daemonIsExternal
+                    ? (!state.hasValidSnapshot
+                          ? tr(es, "Checking daemon...", "Comprobando daemon...")
+                          : (!state.snapshot.daveEnabled
+                                ? tr(es, "NO DAVE! [X] Update", "SIN DAVE! [X] Actualizar")
+                                : (state.daemonOutdated
+                                      ? tr(es, "OUTDATED! [X] Update", "DESACTUALIZADO! [X] Actualizar")
+                                      : tr(es, "Active — [X] Update", "Activo — [X] Actualizar"))))
+                    : tr(es, "[X] Install (GoldHEN FTP)", "[X] Instalar (FTP GoldHEN)")),
           3 },
         { "Save & Apply Settings", "Guardar y Aplicar Ajustes",
           tr(es, "Press [X]", "Pulsa [X]"), 2 }
@@ -1928,26 +1932,34 @@ void AppUi::render(const UiViewState& state, const AvatarCache* avatars, const C
         drawBadge(kWidth - 716, 14, 154, 32, kColGreenSoft, kColGreen,
                   tr(es, "[L2] Call", "[L2] Llamar"), kColGreen);
     }
-    const bool daemonMissingDave = state.daemonConnected && !snap.daveEnabled;
-    const bool daemonNeedsUpdate = daemonMissingDave || (state.daemonIsExternal && state.daemonOutdated);
-    drawBadge(kWidth - 548, 14, 186, 32,
-              daemonMissingDave ? kColRedSoft
-                                : (daemonNeedsUpdate ? kColYellowSoft
-                                                     : (state.daemonIsExternal ? kColGreenSoft
-                                                                               : (state.daemonConnected ? kColYellowSoft : kColRedSoft))),
-              daemonMissingDave ? kColRed
-                                : (daemonNeedsUpdate ? kColYellow
-                                                     : (state.daemonIsExternal ? kColGreen
-                                                                               : (state.daemonConnected ? kColYellow : kColRed))),
-              daemonMissingDave ? tr(es, "No DAVE! [L3]", "Sin DAVE! [L3]")
-                                : (daemonNeedsUpdate ? tr(es, "Update Daemon [L3]", "Act. Daemon [L3]")
-                                                     : (state.daemonIsExternal ? tr(es, "Daemon: Active", "Daemon: Activo")
-                                                                               : (state.daemonConnected ? tr(es, "Embedded Mode", "Modo Embebido")
-                                                                                                        : tr(es, "Connecting...", "Conectando...")))),
-              daemonMissingDave ? kColRed
-                                : (daemonNeedsUpdate ? kColYellow
-                                                     : (state.daemonIsExternal ? kColGreen
-                                                                               : (state.daemonConnected ? kColYellow : kColRed))));
+    const bool checkingDaemon = state.daemonConnected && !state.hasValidSnapshot;
+    const bool daemonMissingDave = state.hasValidSnapshot && state.daemonConnected && !snap.daveEnabled;
+    const bool daemonNeedsUpdate = !state.installPendingRestart &&
+                                   (daemonMissingDave || (state.daemonIsExternal && state.daemonOutdated));
+    SDL_Color dmnBg = kColRedSoft;
+    SDL_Color dmnBd = kColRed;
+    SDL_Color dmnFg = kColRed;
+    const char* dmnText = tr(es, "Connecting...", "Conectando...");
+    if (state.installPendingRestart) {
+        dmnBg = kColGreenSoft; dmnBd = kColGreen; dmnFg = kColGreen;
+        dmnText = tr(es, "Restart PS4", "Reiniciar PS4");
+    } else if (checkingDaemon) {
+        dmnBg = kColYellowSoft; dmnBd = kColYellow; dmnFg = kColYellow;
+        dmnText = tr(es, "Checking...", "Comprobando...");
+    } else if (daemonMissingDave) {
+        dmnBg = kColRedSoft; dmnBd = kColRed; dmnFg = kColRed;
+        dmnText = tr(es, "No DAVE! [L3]", "Sin DAVE! [L3]");
+    } else if (daemonNeedsUpdate) {
+        dmnBg = kColYellowSoft; dmnBd = kColYellow; dmnFg = kColYellow;
+        dmnText = tr(es, "Update Daemon [L3]", "Act. Daemon [L3]");
+    } else if (state.daemonIsExternal) {
+        dmnBg = kColGreenSoft; dmnBd = kColGreen; dmnFg = kColGreen;
+        dmnText = tr(es, "Daemon: Active", "Daemon: Activo");
+    } else if (state.daemonConnected) {
+        dmnBg = kColYellowSoft; dmnBd = kColYellow; dmnFg = kColYellow;
+        dmnText = tr(es, "Embedded Mode", "Modo Embebido");
+    }
+    drawBadge(kWidth - 548, 14, 186, 32, dmnBg, dmnBd, dmnText, dmnFg);
     drawBadge(kWidth - 348, 14, 166, 32, pal.hover, pal.divider,
               tr(es, "[R3] Login", "[R3] Sesion"), kColText);
     drawBadge(kWidth - 168, 14, 144, 32, pal.hover, pal.divider,

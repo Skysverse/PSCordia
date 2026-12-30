@@ -340,8 +340,9 @@ void AudioFrameServer::runLoop() {
 
     auto applyOwnerAck = [&](uint32_t magic, uint32_t seq, uint64_t ackNowUs) -> bool {
         if (magic == kAudioAckFramesMagic) {
-            // Cumulative real-frame ACK (AUD-5): wrap-safe monotonic advance.
+            // Cumulative real-frame ACK (AUD-5 / REL-1): clamp credited delta to sent frames.
             const bool wasInitialized = hasFrameAck;
+            const uint32_t prevAcked = lastAckedFrames;
             uint32_t delta = 0;
             int32_t diff = 0;
             if (!hasFrameAck) {
@@ -356,7 +357,10 @@ void AudioFrameServer::runLoop() {
                 }
             }
             if (!wasInitialized || diff > 0) {
-                unackedActiveFrames = (delta >= unackedActiveFrames) ? 0ULL : (unackedActiveFrames - delta);
+                const int32_t sentBudget = static_cast<int32_t>(totalSentFrames - prevAcked);
+                const uint32_t maxCredible = (sentBudget > 0) ? static_cast<uint32_t>(sentBudget) : 0u;
+                const uint32_t credited = std::min(delta, maxCredible);
+                unackedActiveFrames = (credited >= unackedActiveFrames) ? 0ULL : (unackedActiveFrames - credited);
                 lastPsakUs = ackNowUs;
                 lastClientAckUs_.store(ackNowUs, std::memory_order_relaxed);
                 clientHandshakeOk_.store(true, std::memory_order_relaxed);
@@ -516,6 +520,12 @@ void AudioFrameServer::runLoop() {
                                 break;
                             }
                             const uint64_t promoUs = nowUs();
+                            // REL-3: a stray PSAI candidate must NOT evict a healthy active owner.
+                            if (ownerFd >= 0 && hasClient() && magic == kAudioAckIdleMagic) {
+                                PSC_LOG_INFO("AUD-IPC", "Rejecting PSAI candidate while active owner lease is healthy");
+                                candFailed = true;
+                                break;
+                            }
                             const bool replaced = (ownerFd >= 0);
                             if (ownerFd >= 0) {
                                 close(ownerFd);
@@ -688,7 +698,7 @@ void AudioFrameClient::runLoop() {
 
     while (active_.load(std::memory_order_relaxed)) {
         Ps4Audio* audio = targetAudio_.load(std::memory_order_relaxed);
-        if (!audio || !audio->isPlaybackHealthy()) {
+        if (!audio || !audio->isRelayEligible()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
@@ -752,6 +762,7 @@ void AudioFrameClient::runLoop() {
         uint64_t pendingPcmSinceUs = 0;
         bool sentFirstPsaf = false;
         bool psafConfirmed = false;
+        bool receivedPktAfterFirstPsaf = false;
         uint64_t firstPsafUs = 0;
         bool serverClosedConn = false;
         if (!sendAckPacket(fd, kAudioAckIdleMagic, static_cast<uint32_t>(lastLiveness))) {
@@ -774,7 +785,7 @@ void AudioFrameClient::runLoop() {
 
         while (active_.load(std::memory_order_relaxed)) {
             audio = targetAudio_.load(std::memory_order_relaxed);
-            if (!audio || !audio->isPlaybackHealthy()) {
+            if (!audio || !audio->isRelayEligible()) {
                 break;
             }
 
@@ -837,6 +848,9 @@ void AudioFrameClient::runLoop() {
                                 if (hasNonZeroSample(pcmBuf.data(), pcmBuf.size()) && !receivedPcmSinceAck) {
                                     receivedPcmSinceAck = true;
                                     pendingPcmSinceUs = defaultBridgeUs();
+                                }
+                                if (sentFirstPsaf) {
+                                    receivedPktAfterFirstPsaf = true;
                                 }
                                 readingBody = false;
                                 bodyGot = 0;
@@ -923,8 +937,8 @@ void AudioFrameClient::runLoop() {
         close(fd);
 
         if (active_.load(std::memory_order_relaxed)) {
-            if (!useLegacyPsak && serverClosedConn && sentFirstPsaf && !psafConfirmed &&
-                (defaultBridgeUs() - firstPsafUs) < 250000ULL) {
+            if (!useLegacyPsak && !receivedPktAfterFirstPsaf && serverClosedConn &&
+                sentFirstPsaf && !psafConfirmed && (defaultBridgeUs() - firstPsafUs) < 150000ULL) {
                 useLegacyPsak = true;
                 PSC_LOG_WARN("AUD-IPC", "Daemon rejected PSAF (old daemon installed); falling back to PSAK — reinstall daemon from [L3] Settings");
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));

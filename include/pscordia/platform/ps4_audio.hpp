@@ -74,9 +74,15 @@ public:
         return running_.load(std::memory_order_acquire) &&
                outHealth_.load(std::memory_order_acquire) == OutputHealth::Healthy;
     }
+    bool isRelayEligible() const {
+        return isPlaybackHealthy() && outRouted_.load(std::memory_order_acquire);
+    }
     int32_t userId() const { return userId_; }
 
 private:
+#ifdef __PS4__
+    bool openOutputPortForRole(bool allowUnroutedFallback, bool interruptible);
+#endif
     void captureLoop();
     void playbackLoop();
 
@@ -84,6 +90,7 @@ private:
     std::atomic<bool> muted_{false};
     std::atomic<bool> micOpen_{false};
     std::atomic<bool> spkOpen_{false};
+    std::atomic<bool> outRouted_{false};
     std::atomic<OutputHealth> outHealth_{OutputHealth::Pending};
     std::atomic<uint64_t> playbackLiveness_{0};
     std::atomic<uint64_t> playbackProgress_{0};
