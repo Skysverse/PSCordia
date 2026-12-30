@@ -916,7 +916,7 @@ int main() {
         inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
         assert(connect(cfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
 
-        // (a) Repeated PSAI counter must NOT renew lease past 75ms.
+        // (a) Repeated PSAI counter must NOT renew lease past 90ms.
         const uint32_t psai1[2] { kAudioAckIdleMagic, 1u };
         assert(send(cfd, psai1, sizeof(psai1), 0) == static_cast<ssize_t>(sizeof(psai1)));
         for (int i = 0; i < 40 && !srv.hasClient(); ++i) {
@@ -926,7 +926,7 @@ int main() {
         gFakeClockUs.fetch_add(50000ULL, std::memory_order_acq_rel);
         assert(send(cfd, psai1, sizeof(psai1), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(psai1)));
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        gFakeClockUs.fetch_add(30000ULL, std::memory_order_acq_rel); // total 80ms > 75ms
+        gFakeClockUs.fetch_add(45000ULL, std::memory_order_acq_rel); // total 95ms > 90ms
         for (int i = 0; i < 40 && srv.hasClient(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -952,11 +952,11 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         assert(srv.hasClient());
 
-        // (c) Repeated PSAK=0 with queued PCM expires at +75ms from wrapZero (2135000us).
+        // (c) Repeated PSAK=0 with queued PCM expires at +90ms from wrapZero (2150000us).
         std::vector<int16_t> pcm(256u * 2u, 2222);
         srv.publishStereoGrain(pcm.data(), 256u);
         assert(send(cfd2, wrapZero, sizeof(wrapZero), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(wrapZero)));
-        gFakeClockUs.store(2136000ULL, std::memory_order_release);
+        gFakeClockUs.store(2152000ULL, std::memory_order_release);
         for (int i = 0; i < 40 && srv.hasClient(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
