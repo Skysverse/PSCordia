@@ -1319,9 +1319,11 @@ void AppUi::renderSettingsOverlay(const UiViewState& state) {
     }
 
     if (!state.settingsNotice.empty()) {
-        drawRoundedRect(kBoxX + 42, kBoxY + kBoxH - 104, kBoxW - 84, 42, 8, withAlpha(kColGreenSoft, f));
-        drawRoundedOutline(kBoxX + 42, kBoxY + kBoxH - 104, kBoxW - 84, 42, 8, withAlpha(kColGreen, f));
-        drawText(state.settingsNotice, kBoxX + 58, kBoxY + kBoxH - 93, withAlpha(kColGreen, f), fontSmall_, kBoxW - 116);
+        const SDL_Color nBg = state.settingsNoticeIsError ? kColRedSoft : kColGreenSoft;
+        const SDL_Color nFg = state.settingsNoticeIsError ? kColRed : kColGreen;
+        drawRoundedRect(kBoxX + 42, kBoxY + kBoxH - 104, kBoxW - 84, 42, 8, withAlpha(nBg, f));
+        drawRoundedOutline(kBoxX + 42, kBoxY + kBoxH - 104, kBoxW - 84, 42, 8, withAlpha(nFg, f));
+        drawText(state.settingsNotice, kBoxX + 58, kBoxY + kBoxH - 93, withAlpha(nFg, f), fontSmall_, kBoxW - 116);
     }
 
     drawText(tr(es, "[Up/Down] Select   |   [Left/Right or X] Change / Test Chime   |   [Circle / L3] Close",

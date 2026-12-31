@@ -70,7 +70,22 @@ bool containsMissingHint(const std::string& reply) {
     return low.find("not found") != std::string::npos ||
            low.find("no such") != std::string::npos ||
            low.find("does not exist") != std::string::npos ||
-           low.find("cannot find") != std::string::npos;
+           low.find("cannot find") != std::string::npos ||
+           low.find("file unavailable") != std::string::npos;
+}
+
+bool isPs4SelfFile(const char* localPath) {
+    if (!localPath || !*localPath) {
+        return false;
+    }
+    std::ifstream in(localPath, std::ios::binary);
+    if (!in.is_open()) {
+        return false;
+    }
+    unsigned char magic[4] {};
+    in.read(reinterpret_cast<char*>(magic), 4);
+    return in.gcount() == 4 &&
+           magic[0] == 0x4F && magic[1] == 0x15 && magic[2] == 0x3D && magic[3] == 0x1D;
 }
 
 uint64_t fnv1aInit() {
@@ -96,6 +111,43 @@ bool fileSizeOk(const char* path, size_t minBytes, size_t& outSize) {
     }
     outSize = static_cast<size_t>(st.st_size);
     return outSize >= minBytes;
+}
+
+bool waitSocketReady(int fd, bool forWrite, int64_t deadlineMs, int maxSliceMs, int* outErrno = nullptr) {
+    if (fd < 0 || fd >= FD_SETSIZE) {
+        if (outErrno) *outErrno = EINVAL;
+        return false;
+    }
+    while (true) {
+        if (deadlineExceeded(deadlineMs)) {
+            if (outErrno) *outErrno = ETIMEDOUT;
+            return false;
+        }
+        int sliceMs = maxSliceMs;
+        if (deadlineMs > 0) {
+            const int64_t remMs = deadlineMs - nowMonotonicMs();
+            if (remMs <= 0) {
+                if (outErrno) *outErrno = ETIMEDOUT;
+                return false;
+            }
+            sliceMs = static_cast<int>(std::max<int64_t>(1LL, std::min<int64_t>(remMs, maxSliceMs)));
+        }
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        timeval tv {};
+        tv.tv_sec = sliceMs / 1000;
+        tv.tv_usec = (sliceMs % 1000) * 1000;
+        const int rc = select(fd + 1, forWrite ? nullptr : &fds, forWrite ? &fds : nullptr, nullptr, &tv);
+        if (rc > 0) {
+            return true;
+        }
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        if (outErrno) *outErrno = (rc == 0) ? ETIMEDOUT : errno;
+        return false;
+    }
 }
 
 bool applyRemainingSocketTimeout(int fd, int64_t deadlineMs, int maxTimeoutMs) {
@@ -180,7 +232,7 @@ int connectLoopback(uint16_t port, int maxTimeoutMs, int64_t deadlineMs) {
     }
 
     if (origFlags >= 0) {
-        fcntl(fd, F_SETFL, origFlags);
+        fcntl(fd, F_SETFL, origFlags & ~O_NONBLOCK);
     }
     if (!applyRemainingSocketTimeout(fd, deadlineMs, maxTimeoutMs)) {
         close(fd);
@@ -189,10 +241,12 @@ int connectLoopback(uint16_t port, int maxTimeoutMs, int64_t deadlineMs) {
     return fd;
 }
 
-bool sendAll(int fd, const char* data, size_t len, int64_t deadlineMs) {
+bool sendAll(int fd, const char* data, size_t len, int64_t deadlineMs, int* outErrno = nullptr) {
     size_t sent = 0;
     while (sent < len) {
-        if (!applyRemainingSocketTimeout(fd, deadlineMs, 5000)) {
+        int waitErr = 0;
+        if (!waitSocketReady(fd, true, deadlineMs, 5000, &waitErr)) {
+            if (outErrno) *outErrno = waitErr;
             return false;
         }
 #ifdef MSG_NOSIGNAL
@@ -202,9 +256,10 @@ bool sendAll(int fd, const char* data, size_t len, int64_t deadlineMs) {
 #endif
         if (n > 0) {
             sent += static_cast<size_t>(n);
-        } else if (n < 0 && errno == EINTR) {
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
             continue;
         } else {
+            if (outErrno) *outErrno = (n < 0) ? errno : EPIPE;
             return false;
         }
     }
@@ -222,11 +277,11 @@ bool readFtpReply(int ctrlFd, int& outCode, std::string& outLine, int64_t deadli
     for (int lineCount = 0; lineCount < 128; ++lineCount) {
         line.clear();
         while (line.size() < 512) {
-            if (!applyRemainingSocketTimeout(ctrlFd, deadlineMs, 5000)) {
+            if (!waitSocketReady(ctrlFd, false, deadlineMs, 5000)) {
                 return false;
             }
             const ssize_t n = recv(ctrlFd, &ch, 1, 0);
-            if (n < 0 && errno == EINTR) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
                 continue;
             }
             if (n <= 0) {
@@ -449,13 +504,14 @@ bool uploadFileViaFtp(int ctrlFd,
 
     std::vector<char> buf(32768);
     bool writeOk = true;
+    int sendErrno = 0;
     size_t totalSent = 0;
     while (in.good()) {
         in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
         const std::streamsize got = in.gcount();
         if (got > 0) {
             outHash = fnv1aUpdate(outHash, buf.data(), static_cast<size_t>(got));
-            if (!sendAll(dataFd, buf.data(), static_cast<size_t>(got), deadlineMs)) {
+            if (!sendAll(dataFd, buf.data(), static_cast<size_t>(got), deadlineMs, &sendErrno)) {
                 writeOk = false;
                 break;
             }
@@ -467,8 +523,12 @@ bool uploadFileViaFtp(int ctrlFd,
     shutdown(dataFd, SHUT_WR);
     close(dataFd);
 
-    if (!readFtpReply(ctrlFd, code, reply, deadlineMs) || !writeOk || !readOk || (code != 226 && code != 250)) {
-        outErr = "FTP upload incomplete for " + remotePath + " (" + std::to_string(code) + ")";
+    const bool gotReply = readFtpReply(ctrlFd, code, reply, deadlineMs);
+    if (!gotReply || !writeOk || !readOk || (code != 226 && code != 250)) {
+        outErr = "FTP upload incomplete for " + remotePath + " (" + std::to_string(code) +
+                 ", sent=" + std::to_string(totalSent) + "/" + std::to_string(expectedLocalSize) +
+                 ", w=" + (writeOk ? "1" : "0") + ", r=" + (readOk ? "1" : "0") +
+                 ", err=" + std::to_string(sendErrno) + ")";
         return false;
     }
     return true;
@@ -578,7 +638,7 @@ FtpDownloadResult downloadFileViaFtpStrict(int ctrlFd,
     bool ioErr = false;
     bool overflow = false;
     while (true) {
-        if (!applyRemainingSocketTimeout(dataFd, deadlineMs, 5000)) {
+        if (!waitSocketReady(dataFd, false, deadlineMs, 5000)) {
             ioErr = true;
             break;
         }
@@ -595,7 +655,7 @@ FtpDownloadResult downloadFileViaFtpStrict(int ctrlFd,
             cleanEof = true;
             break;
         }
-        if (errno == EINTR) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
             continue;
         }
         ioErr = true;
@@ -638,6 +698,7 @@ struct StagedSwap {
     std::string bakPath;
     size_t expectedSize = 0;
     uint64_t expectedHash = 0;
+    bool isSelfBinary = false;
     bool checkOriginHash = false;
     bool checkOriginExistence = false;
     bool expectedInitialTargetExists = false;
@@ -887,9 +948,13 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
         (void)sendFtpCmd(ctrlFd, "MKD " + sfoDir, code, reply, deadlineMs);
     }
 
-    swaps.push_back(StagedSwap{
-        spec.remoteDaemonBin, spec.remoteDaemonBin + tmpSuffix, spec.remoteDaemonBin + ".psc_bak", binSize
-    });
+    StagedSwap binSwap;
+    binSwap.target = spec.remoteDaemonBin;
+    binSwap.tmpPath = spec.remoteDaemonBin + tmpSuffix;
+    binSwap.bakPath = spec.remoteDaemonBin + ".psc_bak";
+    binSwap.expectedSize = binSize;
+    binSwap.isSelfBinary = isPs4SelfFile(spec.localDaemonBin.c_str());
+    swaps.push_back(std::move(binSwap));
     swaps.push_back(StagedSwap{
         spec.remoteDaemonSfo, spec.remoteDaemonSfo + tmpSuffix, spec.remoteDaemonSfo + ".psc_bak", sfoSize
     });
@@ -970,9 +1035,13 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
         }
         updatePluginsIni = (!iniHadOrigin) || (mergedIni != existingIni);
 
-        swaps.push_back(StagedSwap{
-            spec.remotePluginBin, spec.remotePluginBin + tmpSuffix, spec.remotePluginBin + ".psc_bak", pluginSize
-        });
+        StagedSwap prxSwap;
+        prxSwap.target = spec.remotePluginBin;
+        prxSwap.tmpPath = spec.remotePluginBin + tmpSuffix;
+        prxSwap.bakPath = spec.remotePluginBin + ".psc_bak";
+        prxSwap.expectedSize = pluginSize;
+        prxSwap.isSelfBinary = isPs4SelfFile(spec.localPluginBin.c_str());
+        swaps.push_back(std::move(prxSwap));
         if (!uploadFileViaFtp(ctrlFd, spec.localPluginBin.c_str(), pluginSize, swaps.back().tmpPath,
                               deadlineMs, swaps.back().expectedHash, upErr)) {
             return failBeforeSwap(upErr);
@@ -998,11 +1067,18 @@ bool installDaemonViaFtpCustom(const DaemonInstallSpec& spec,
     }
 
     // Verify every staged temp matches expected size BEFORE touching any target (FTP-1).
+    // GoldHEN FTP v2.2 auto-decrypts PS4 SELF files on SIZE, reporting the larger ELF size.
     for (const auto& sw : swaps) {
         size_t tmpSz = 0;
-        if (ftpProbeRemote3(ctrlFd, sw.tmpPath, tmpSz, deadlineMs) != RemoteProbeState::Present ||
-            tmpSz != sw.expectedSize) {
-            return failBeforeSwap("Staged temp verification failed for " + sw.tmpPath);
+        const RemoteProbeState tmpState = ftpProbeRemote3(ctrlFd, sw.tmpPath, tmpSz, deadlineMs);
+        const bool sizeOk = sw.isSelfBinary
+            ? (tmpSz >= std::max<size_t>(1024u, sw.expectedSize / 2u))
+            : (tmpSz == sw.expectedSize);
+        if (tmpState != RemoteProbeState::Present || !sizeOk) {
+            return failBeforeSwap("Staged temp verification failed for " + sw.tmpPath +
+                                  " (got=" + std::to_string(tmpSz) +
+                                  ", expected=" + std::to_string(sw.expectedSize) +
+                                  ", self=" + (sw.isSelfBinary ? "1" : "0") + ")");
         }
     }
 
@@ -1359,7 +1435,7 @@ bool installBundledDaemonViaGoldHenFtp(std::string& outMessage,
     spec.instanceId = installedOnInstanceId;
     spec.sendMtrw = true;
     spec.sendChmod = true;
-    spec.totalTimeoutSec = 45;
+    spec.totalTimeoutSec = 90;
     spec.rollbackTimeoutSec = 10;
 
     return installDaemonViaFtpCustom(spec, outMessage, spanish, cancelFlag);

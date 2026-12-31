@@ -266,6 +266,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 view.confirmDowngradeArmed = false;
             }
             view.settingsNotice = finishedMsg;
+            view.settingsNoticeIsError = !finishedOk;
             installPhase.store(static_cast<int>(InstallPhase::Idle), std::memory_order_release);
         }
 
@@ -496,8 +497,10 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 const std::string diag = ipcEv.value("status", "");
                 if (fgAudioActive) {
                     view.settingsNotice = "AUD(UI): " + fgAudio.diagnosticStatus() + " | DMN: " + diag;
+                    view.settingsNoticeIsError = false;
                 } else if (!diag.empty()) {
                     view.settingsNotice = "AUD: " + diag;
+                    view.settingsNoticeIsError = false;
                 }
             } else if (evName == "error") {
                 view.bannerError = ipcEv.value("message", "Error del daemon");
@@ -627,6 +630,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                 if (!view.installPendingRestart &&
                     installPhase.load(std::memory_order_acquire) == static_cast<int>(InstallPhase::Idle)) {
                     view.settingsNotice.clear();
+                    view.settingsNoticeIsError = false;
                 }
             }
             if (pad.justPressed(PadButton::R3) && !view.spotlightMode) {
@@ -738,8 +742,10 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             view.settingsNotice = view.uiSpanish
                                 ? std::string("Tema actualizado: ") + uiThemeToString(view.uiTheme)
                                 : std::string("Theme updated: ") + uiThemeToString(view.uiTheme);
+                            view.settingsNoticeIsError = false;
                         } else {
                             view.settingsNotice = saveErr;
+                            view.settingsNoticeIsError = true;
                         }
                     } else if (view.selectedSettingIdx == 2) {
                         view.autoOpenStage = !view.autoOpenStage;
@@ -749,10 +755,12 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             view.settingsNotice = view.uiSpanish
                                 ? "Tono de prueba enviado (Audio Auto: App + XMB + Juego)."
                                 : "Test chime sent (Auto Audio: UI + XMB + Game).";
+                            view.settingsNoticeIsError = false;
                         } else {
                             view.settingsNotice = view.uiSpanish
                                 ? "No se pudo enviar el tono (daemon desconectado o error IPC)."
                                 : "Could not send test chime (daemon disconnected or IPC error).";
+                            view.settingsNoticeIsError = true;
                         }
                     } else if (view.selectedSettingIdx == 4) {
                         constexpr StreamQualityPreset kPresets[4] = {
@@ -779,11 +787,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             view.settingsNotice = view.uiSpanish
                                 ? std::string("Calidad Go Live actualizada: ") + streamQualityToString(view.streamQuality)
                                 : std::string("Go Live quality updated: ") + streamQualityToString(view.streamQuality);
+                            view.settingsNoticeIsError = false;
                             if (view.daemonConnected) {
                                 ipcClient.sendCommand(ipc::makeCmdReloadConfig());
                             }
                         } else {
                             view.settingsNotice = saveErr;
+                            view.settingsNoticeIsError = true;
                         }
                     } else if (view.selectedSettingIdx == 5) {
                         view.startMuted = !view.startMuted;
@@ -803,11 +813,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             view.settingsNotice = view.uiSpanish
                                 ? (view.notificationsEnabled ? "Notificaciones PS4: SI" : "Notificaciones PS4: NO")
                                 : (view.notificationsEnabled ? "PS4 notifications: ON" : "PS4 notifications: OFF");
+                            view.settingsNoticeIsError = false;
                             if (view.daemonConnected) {
                                 ipcClient.sendCommand(ipc::makeCmdReloadConfig());
                             }
                         } else {
                             view.settingsNotice = saveErr;
+                            view.settingsNoticeIsError = true;
                         }
                     } else if (view.selectedSettingIdx == 7 && pad.justPressed(PadButton::Cross)) {
                         openQrLogin();
@@ -816,16 +828,19 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             view.settingsNotice = view.uiSpanish
                                 ? "Ya actualizado — reinicia la PS4 para aplicar el nuevo daemon."
                                 : "Already updated — restart your PS4 to apply the new daemon.";
+                            view.settingsNoticeIsError = false;
                         } else if (view.daemonConnected && !view.hasValidSnapshot && !embeddedDaemon.isRunning()) {
                             // Wait for identity snapshot before writing over an unknown external daemon version (UPD-1).
                             view.settingsNotice = view.uiSpanish
                                 ? "Comprobando version del daemon... Espera un momento."
                                 : "Checking daemon version... Please wait.";
+                            view.settingsNoticeIsError = false;
                         } else if (view.daemonNewer && !view.confirmDowngradeArmed) {
                             view.confirmDowngradeArmed = true;
                             view.settingsNotice = view.uiSpanish
                                 ? "AVISO: El daemon instalado es MAS NUEVO. Pulsa [X] otra vez para bajar de version."
                                 : "WARNING: Installed daemon is NEWER. Press [X] again to confirm downgrade.";
+                            view.settingsNoticeIsError = true;
                         } else {
                             int expectedIdle = static_cast<int>(InstallPhase::Idle);
                             if (installPhase.compare_exchange_strong(
@@ -846,6 +861,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                                 view.settingsNotice = view.uiSpanish
                                     ? "Instalando daemon via GoldHEN FTP..."
                                     : "Installing daemon via GoldHEN FTP...";
+                                view.settingsNoticeIsError = false;
                                 const bool esCopy = view.uiSpanish;
                                 const std::string instIdCopy = view.snapshot.daemonInstanceId;
                                 const bool started = installThread.start([&, esCopy, instIdCopy]() {
@@ -866,6 +882,7 @@ int main(int /*argc*/, char* /*argv*/[]) {
                                     view.settingsNotice = view.uiSpanish
                                         ? "No se pudo iniciar el hilo del instalador."
                                         : "Failed to start installer thread.";
+                                    view.settingsNoticeIsError = true;
                                 }
                             }
                         }
@@ -889,11 +906,13 @@ int main(int /*argc*/, char* /*argv*/[]) {
                             view.settingsNotice = view.uiSpanish
                                 ? "Ajustes guardados y aplicados."
                                 : "Settings saved and applied.";
+                            view.settingsNoticeIsError = false;
                             if (view.daemonConnected) {
                                 ipcClient.sendCommand(ipc::makeCmdReloadConfig());
                             }
                         } else {
                             view.settingsNotice = saveErr;
+                            view.settingsNoticeIsError = true;
                         }
                     }
                 }
