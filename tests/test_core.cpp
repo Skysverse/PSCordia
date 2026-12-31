@@ -2416,8 +2416,11 @@ int main() {
                                 if (it != fs.end()) {
                                     size_t reportedSz = it->second.size();
                                     if (cfg.selfDecryptSizeDelta > 0 &&
-                                        (p.rfind("/sys/eboot.bin", 0) == 0 ||
-                                         p.rfind("/data/GoldHEN/plugins/pscordia_audio.prx", 0) == 0)) {
+                                        it->second.size() >= 4u &&
+                                        static_cast<unsigned char>(it->second[0]) == 0x4Fu &&
+                                        static_cast<unsigned char>(it->second[1]) == 0x15u &&
+                                        static_cast<unsigned char>(it->second[2]) == 0x3Du &&
+                                        static_cast<unsigned char>(it->second[3]) == 0x1Du) {
                                         reportedSz += cfg.selfDecryptSizeDelta;
                                     }
                                     sendLine("213 " + std::to_string(reportedSz));
