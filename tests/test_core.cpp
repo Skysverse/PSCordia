@@ -2241,6 +2241,10 @@ int main() {
             bool sameSizeOriginalBin = false;
             bool loseBinBakOnPromote = false;
             bool failRetrIniBak = false;
+            bool goldHenV22MissingReply = false;
+            size_t selfDecryptSizeDelta = 0;
+            int pauseDrainOnceMs = 0;
+            std::string customLocalBinPath;
             std::string initialIniBak;
             std::string concurrentCreateIniOnTmpStor;
             std::string instanceId;
@@ -2339,11 +2343,22 @@ int main() {
                         } else if (line.rfind("STOR ", 0) == 0) {
                             const std::string p = line.substr(5);
                             const int dc = accept(dataLs, nullptr, nullptr);
+                            if (cfg.pauseDrainOnceMs > 0) {
+                                int rcvBuf = 8192;
+                                setsockopt(dc, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+                            }
                             sendLine("150 open");
                             std::string body;
-                            char buf[1024];
+                            char buf[4096];
                             ssize_t n = 0;
-                            while ((n = recv(dc, buf, sizeof(buf), 0)) > 0) body.append(buf, static_cast<size_t>(n));
+                            bool paused = false;
+                            while ((n = recv(dc, buf, sizeof(buf), 0)) > 0) {
+                                body.append(buf, static_cast<size_t>(n));
+                                if (!paused && cfg.pauseDrainOnceMs > 0 && body.size() >= 16384u) {
+                                    paused = true;
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(cfg.pauseDrainOnceMs));
+                                }
+                            }
                             close(dc);
                             close(dataLs);
                             dataLs = -1;
@@ -2375,7 +2390,9 @@ int main() {
                             }
                             if (!exists) {
                                 if (dataLs >= 0) { close(dataLs); dataLs = -1; }
-                                sendLine("550 File not found");
+                                sendLine(cfg.goldHenV22MissingReply
+                                             ? "550 Requested action not taken. File unavailable."
+                                             : "550 File not found");
                             } else {
                                 const int dc = accept(dataLs, nullptr, nullptr);
                                 sendLine("150 open");
@@ -2396,8 +2413,19 @@ int main() {
                             } else {
                                 std::lock_guard<std::mutex> lk(fsMu);
                                 auto it = fs.find(p);
-                                if (it != fs.end()) sendLine("213 " + std::to_string(it->second.size()));
-                                else sendLine("550 File not found");
+                                if (it != fs.end()) {
+                                    size_t reportedSz = it->second.size();
+                                    if (cfg.selfDecryptSizeDelta > 0 &&
+                                        (p.rfind("/sys/eboot.bin", 0) == 0 ||
+                                         p.rfind("/data/GoldHEN/plugins/pscordia_audio.prx", 0) == 0)) {
+                                        reportedSz += cfg.selfDecryptSizeDelta;
+                                    }
+                                    sendLine("213 " + std::to_string(reportedSz));
+                                } else {
+                                    sendLine(cfg.goldHenV22MissingReply
+                                                 ? "550 Requested action not taken. File unavailable."
+                                                 : "550 File not found");
+                                }
                             }
                         } else if (line.rfind("RNFR ", 0) == 0) {
                             rnfrPath = line.substr(5);
@@ -2450,7 +2478,7 @@ int main() {
 
             DaemonInstallSpec spec;
             spec.ftpPort = port;
-            spec.localDaemonBin = locBin;
+            spec.localDaemonBin = cfg.customLocalBinPath.empty() ? locBin : cfg.customLocalBinPath;
             spec.localDaemonSfo = locSfo;
             if (withPrx) spec.localPluginBin = locPrx;
             spec.remoteDaemonDir = "/sys";
@@ -2631,6 +2659,48 @@ int main() {
             assert(!ok);
             assert(fs["/data/GoldHEN/plugins.ini"] == foreignIni);
             assert(fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+        }
+        // 27o: GoldHEN FTP v2.2 real quirks: "550 ... File unavailable.", SELF auto-decrypted SIZE,
+        // and large upload (>256 KiB) with backpressure pause -> must succeed cleanly!
+        {
+            const std::string locSelfBin = tmpDir + "/eboot_self.bin";
+            std::string selfData(512u * 1024u, 'E');
+            selfData[0] = static_cast<char>(0x4F);
+            selfData[1] = static_cast<char>(0x15);
+            selfData[2] = static_cast<char>(0x3D);
+            selfData[3] = static_cast<char>(0x1D);
+            writeFile(locSelfBin, selfData);
+
+            MockFtpCfg cfg;
+            cfg.goldHenV22MissingReply = true;
+            cfg.selfDecryptSizeDelta = 131072u;
+            cfg.pauseDrainOnceMs = 25;
+            cfg.customLocalBinPath = locSelfBin;
+            bool ok = false, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            assert(ok);
+            assert(fs["/sys/eboot.bin"] == selfData);
+            assert(fs.find("/sys/eboot.bin.psc_bak") == fs.end());
+            assert(fs["/data/GoldHEN/plugins.ini"].find("/data/GoldHEN/plugins/pscordia_audio.prx") != std::string::npos);
+            unlink(locSelfBin.c_str());
+        }
+        // 27p: Even with GoldHEN FTP v2.2 missing reply enabled, "550 Failed to open" and
+        // "550 Permission denied" remain Indeterminate and abort without mutating originals.
+        {
+            MockFtpCfg cfg;
+            cfg.goldHenV22MissingReply = true;
+            cfg.sizeFailedToOpenOnBin = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            assert(!ok && !sawDele && fs["/sys/eboot.bin"] == std::string(1024, 'O'));
+        }
+        {
+            MockFtpCfg cfg;
+            cfg.goldHenV22MissingReply = true;
+            cfg.sizeDeniedOnBin = true;
+            bool ok = true, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
+            runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            assert(!ok && !sawDele && fs["/sys/eboot.bin"] == std::string(1024, 'O'));
         }
         unlink(locBin.c_str()); unlink(locSfo.c_str()); unlink(locPrx.c_str());
         unlink(markerPath.c_str()); rmdir(tmpDir.c_str());

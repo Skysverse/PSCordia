@@ -61,6 +61,7 @@ struct UiViewState {
     StreamQualityPreset streamQuality = StreamQualityPreset::Balanced720p60;
     bool startMuted = false;
     std::string settingsNotice;
+    bool settingsNoticeIsError = false;
     bool voiceStageMode = false;
     bool spotlightMode = false;
     int selectedStreamIdx = 0;
