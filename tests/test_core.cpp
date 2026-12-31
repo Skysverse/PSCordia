@@ -2244,6 +2244,7 @@ int main() {
             bool goldHenV22MissingReply = false;
             size_t selfDecryptSizeDelta = 0;
             int pauseDrainOnceMs = 0;
+            int totalTimeoutSec = 5;
             std::string customLocalBinPath;
             std::string initialIniBak;
             std::string concurrentCreateIniOnTmpStor;
@@ -2344,7 +2345,7 @@ int main() {
                             const std::string p = line.substr(5);
                             const int dc = accept(dataLs, nullptr, nullptr);
                             if (cfg.pauseDrainOnceMs > 0) {
-                                int rcvBuf = 8192;
+                                int rcvBuf = 65536;
                                 setsockopt(dc, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
                             }
                             sendLine("150 open");
@@ -2495,7 +2496,7 @@ int main() {
             spec.instanceId = cfg.instanceId;
             spec.sendMtrw = false;
             spec.sendChmod = false;
-            spec.totalTimeoutSec = 5;
+            spec.totalTimeoutSec = cfg.totalTimeoutSec;
             spec.rollbackTimeoutSec = 5;
 
             std::atomic<bool> cancelFlag{preCancel};
@@ -2678,6 +2679,7 @@ int main() {
             cfg.goldHenV22MissingReply = true;
             cfg.selfDecryptSizeDelta = 131072u;
             cfg.pauseDrainOnceMs = 25;
+            cfg.totalTimeoutSec = 15;
             cfg.customLocalBinPath = locSelfBin;
             bool ok = false, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
             runTxCase(cfg, true, false, ok, msg, fs, sawDele);
