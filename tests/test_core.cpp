@@ -2681,6 +2681,10 @@ int main() {
             cfg.customLocalBinPath = locSelfBin;
             bool ok = false, sawDele = false; std::string msg; std::map<std::string, std::string> fs;
             runTxCase(cfg, true, false, ok, msg, fs, sawDele);
+            if (!ok) {
+                std::fflush(stdout);
+                std::cerr << "[27o FAIL] msg=" << msg << std::endl;
+            }
             assert(ok);
             assert(fs["/sys/eboot.bin"] == selfData);
             assert(fs.find("/sys/eboot.bin.psc_bak") == fs.end());
