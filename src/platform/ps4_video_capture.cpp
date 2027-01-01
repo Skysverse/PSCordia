@@ -536,7 +536,8 @@ void Ps4VideoCapture::captureLoop() {
     }
     const std::string detail = avErr.empty() ? "" : (" [" + avErr + "]");
     const std::string msg = "Go Live could not start capture" + detail +
-        " — update/reboot PSCD00002 or provide local H.264 on :8080/video.h264 or MPEG-TS :5900";
+        " — native PS4 capture needs kernel privilege the daemon lacks; run a capture payload"
+        " (PBS pbs.elf -> H.264 on :7520/video.h264), or set external_source_url (MPEG-TS :5900 also works)";
     PSC_LOG_ERROR("VCAP", msg);
     if (errorCb_) {
         errorCb_(msg);
@@ -992,8 +993,13 @@ Ps4VideoCapture::CaptureRunOutcome Ps4VideoCapture::runHttpAnnexBFallback() {
     if (externalSourceUrl_.rfind("http://", 0) == 0) {
         urls.push_back(externalSourceUrl_);
     } else {
-        urls.push_back("http://127.0.0.1:8080/video.h264");
-        urls.push_back("http://127.0.0.1:8888/video.h264");
+        // Auto-probe known local capture-payload feeds. Native avcap needs kernel-level
+        // privilege (ptrace-gate patching) the sandboxed daemon does not have, so Go Live
+        // relies on a privileged capture payload serving H.264 Annex B over loopback.
+        urls.push_back("http://127.0.0.1:7520/video.h264");  // PBS-Payload (pbs.elf) default (>= v0.4.0-beta.7)
+        urls.push_back("http://127.0.0.1:9999/video.h264");  // PBS-Payload legacy default (< v0.4.0-beta.7)
+        urls.push_back("http://127.0.0.1:8080/video.h264");  // generic H.264 elementary-stream server
+        urls.push_back("http://127.0.0.1:8888/video.h264");  // generic alternate
     }
 
     int fd = -1;

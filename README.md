@@ -109,7 +109,7 @@ See [`.github/workflows/build-ps4.yml`](.github/workflows/build-ps4.yml) and [`.
 
 - **Unofficial Client / Discord ToS:** Automating a personal Discord user account is against Discord's Terms of Service. **Use a secondary account** at your own discretion (bot tokens are also supported).
 - **Credentials:** PSCordia never writes passwords to disk — only the session token returned by Discord is stored locally in `/data/pscordia/config.json`. See [`SECURITY.md`](SECURITY.md).
-- **Go Live Broadcasting:** *Watching* friends' streams works natively (720p30). *Broadcasting* your PS4 screen requires a firmware-specific capture/encoder module and is still experimental.
+- **Go Live Broadcasting:** *Watching* friends' streams works natively (720p30). *Broadcasting* your PS4 screen is experimental: the PS4 hardware H.264 encoder (`sceVshAvcap*`) requires kernel-level privilege (ptrace-gate patching / a privileged process) that the sandboxed PSCD00002 daemon does **not** have, so a direct capture returns `0x80A7000A`. Instead, run a privileged **capture payload** that serves H.264 Annex B over loopback and PSCordia bridges to it automatically. PSCordia auto-probes `http://127.0.0.1:7520/video.h264` (the [PBS-Payload](https://github.com/seregonwar/PBS-Payload) `pbs.elf` default), then `:9999`, `:8080`, `:8888`; or pin any host/port via `stream.external_source_url` in `config.json` (e.g. `"http://127.0.0.1:7520/video.h264"` or `"mpegts://127.0.0.1:5900"`). The capture payload must match your console's firmware.
 
 ---
 

@@ -16,5 +16,9 @@
     "output_volume": 1.0,
     "vad_threshold": 0.015,
     "start_muted": false
+  },
+  "stream": {
+    "quality": "720p60",
+    "external_source_url": ""
   }
 }
