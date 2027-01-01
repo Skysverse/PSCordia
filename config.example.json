@@ -20,5 +20,9 @@
   "stream": {
     "quality": "720p60",
     "external_source_url": ""
+  },
+  "phone_mic": {
+    "enabled": true,
+    "port": 8765
   }
 }

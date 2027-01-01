@@ -8,6 +8,7 @@
 #include "pscordia/ipc/ipc_protocol.hpp"
 #include "pscordia/ipc/ipc_server.hpp"
 #include "pscordia/ipc/video_frame_bridge.hpp"
+#include "pscordia/net/phone_mic_server.hpp"
 #include "pscordia/platform/ps4_audio.hpp"
 #include "pscordia/platform/ps4_game_tracker.hpp"
 #include "pscordia/platform/ps4_notifier.hpp"
@@ -235,6 +236,17 @@ void DaemonRuntime::runLoop() {
     }
     state.micMuted = audio->isMuted();
 
+    // Phone-mic bridge: lets the user talk through a phone browser (where Bluetooth/AirPods
+    // work) while the PS4 streams, on a single account. Fully isolated and fail-safe.
+    auto phoneMic = std::make_unique<PhoneMicServer>();
+    if (manageAudio_ && config.phoneMic.enabled && audio->isRunning()) {
+        if (!phoneMic->start(*audio, config.phoneMic.port)) {
+            PSC_LOG_WARN("DAEMON", "Phone mic server did not start; continuing without it");
+        }
+    } else if (!config.phoneMic.enabled) {
+        PSC_LOG_INFO("DAEMON", "Phone mic disabled in config");
+    }
+
     PSC_LOG_INFO("DAEMON", "[4/8] Creating RestClient");
     auto rest = std::make_unique<RestClient>(config);
     PSC_LOG_INFO("DAEMON", "[5/8] Creating VoiceEngine, VideoFrameServer & StreamEngine");
@@ -280,6 +292,9 @@ void DaemonRuntime::runLoop() {
         }
         if (notifier) {
             notifier->stop();
+        }
+        if (phoneMic) {
+            phoneMic->stop();
         }
         if (manageAudio_ && audio) {
             audio->setExternalPlaybackSink(nullptr);

@@ -218,6 +218,7 @@ void Ps4Audio::setHostAudioMockOps(const HostAudioMockOps* ops) {
 
 Ps4Audio::Ps4Audio()
     : micRing_(std::make_unique<SpscRingBuffer<int16_t, 16384>>()),
+      phoneMicRing_(std::make_unique<SpscRingBuffer<int16_t, 16384>>()),
       playbackRing_(std::make_unique<SpscRingBuffer<int16_t, 32768>>()),
       streamPlaybackRing_(std::make_unique<SpscRingBuffer<int16_t, 32768>>()) {}
 
@@ -595,6 +596,7 @@ bool Ps4Audio::init(int32_t userId,
     lastPeak_.store(0, std::memory_order_relaxed);
     voiceGrainCount_.store(0, std::memory_order_relaxed);
     micRing_->clear();
+    phoneMicRing_->clear();
     playbackRing_->clear();
     streamPlaybackRing_->clear();
 
@@ -739,6 +741,7 @@ void Ps4Audio::shutdown() {
     // Drain any external ring reader/writer without holding ringLifecycleMutex_ during join().
     std::unique_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
     micRing_->clear();
+    phoneMicRing_->clear();
     playbackRing_->clear();
     streamPlaybackRing_->clear();
     {
@@ -773,10 +776,58 @@ bool Ps4Audio::readMicFrame48kMono(int16_t* dst960) {
     if (!running_.load(std::memory_order_relaxed)) {
         return false;
     }
+    if (phoneMicActive_.load(std::memory_order_relaxed)) {
+        // Phone-mic bridge active: serve injected phone audio instead of the HW mic.
+        // The hardware capture thread keeps filling micRing_ in the background; we simply
+        // ignore it while a phone is the source, so reverting is instant on disconnect.
+        if (phoneMicRing_->availableRead() < static_cast<size_t>(kOpusFrameSamples)) {
+            return false;
+        }
+        if (phoneMicRing_->pop(dst960, kOpusFrameSamples) != static_cast<size_t>(kOpusFrameSamples)) {
+            return false;
+        }
+        const float gain = inputGain_.load(std::memory_order_relaxed);
+        if (gain != 1.0f) {
+            for (int i = 0; i < kOpusFrameSamples; ++i) {
+                int32_t v = static_cast<int32_t>(static_cast<float>(dst960[i]) * gain);
+                if (v > 32767) {
+                    v = 32767;
+                } else if (v < -32768) {
+                    v = -32768;
+                }
+                dst960[i] = static_cast<int16_t>(v);
+            }
+        }
+        return true;
+    }
     if (micRing_->availableRead() < static_cast<size_t>(kOpusFrameSamples)) {
         return false;
     }
     return micRing_->pop(dst960, kOpusFrameSamples) == static_cast<size_t>(kOpusFrameSamples);
+}
+
+void Ps4Audio::setPhoneMicActive(bool active) {
+    if (active) {
+        // Take the exclusive lifecycle lock so clear() can never race the voice consumer
+        // (readMicFrame48kMono holds the shared lock). The producer (PhoneMicServer) calls
+        // this once before it begins pushing, so there is no concurrent producer here.
+        std::unique_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
+        phoneMicRing_->clear();
+        phoneMicActive_.store(true, std::memory_order_release);
+    } else {
+        phoneMicActive_.store(false, std::memory_order_release);
+    }
+}
+
+size_t Ps4Audio::pushPhoneMicPcm48kMono(const int16_t* samples, size_t count) {
+    if (!samples || count == 0) {
+        return 0;
+    }
+    std::shared_lock<std::shared_mutex> ringLock(ringLifecycleMutex_);
+    if (!phoneMicRing_) {
+        return 0;
+    }
+    return phoneMicRing_->push(samples, count);
 }
 
 bool Ps4Audio::writePlaybackFrame48kStereo(const int16_t* src960Stereo) {

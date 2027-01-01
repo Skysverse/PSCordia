@@ -46,6 +46,15 @@ struct AudioConfig {
     bool startMuted = false;
 };
 
+// Phone-mic bridge: use a phone browser (where Bluetooth/AirPods work) as the voice mic
+// while the PS4 streams. The daemon serves a small HTTPS page and ingests 48 kHz mono
+// PCM16 over a WebSocket. HTTPS (self-signed) is required because browsers only grant
+// microphone access on a secure origin.
+struct PhoneMicConfig {
+    bool enabled = true;
+    uint16_t port = 8765;
+};
+
 struct AppConfig {
     std::string token;
     AccountType accountType = AccountType::User;
@@ -64,6 +73,7 @@ struct AppConfig {
     bool logToFile = true;
     AudioConfig audio;
     StreamConfig stream;
+    PhoneMicConfig phoneMic;
 };
 
 constexpr const char* kDefaultDataDir = "/data/pscordia";

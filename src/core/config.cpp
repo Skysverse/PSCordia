@@ -220,6 +220,15 @@ bool loadConfig(const std::string& path, AppConfig& outConfig, std::string& outE
         outConfig.stream.externalSourceUrl = st.value("external_source_url", "");
     }
 
+    if (j.contains("phone_mic") && j["phone_mic"].is_object()) {
+        const auto& pm = j["phone_mic"];
+        outConfig.phoneMic.enabled = pm.value("enabled", true);
+        const int port = pm.value("port", 8765);
+        if (port >= 1 && port <= 65535) {
+            outConfig.phoneMic.port = static_cast<uint16_t>(port);
+        }
+    }
+
     return true;
 }
 
@@ -274,6 +283,10 @@ bool saveConfig(const std::string& path, const AppConfig& config, std::string& o
         {"stream", {
             {"quality", streamQualityToString(config.stream.quality)},
             {"external_source_url", config.stream.externalSourceUrl}
+        }},
+        {"phone_mic", {
+            {"enabled", config.phoneMic.enabled},
+            {"port", config.phoneMic.port}
         }}
     };
 

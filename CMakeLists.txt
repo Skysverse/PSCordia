@@ -33,6 +33,7 @@ set(PSCORDIA_RUNTIME_SOURCES
     src/ipc/ipc_server.cpp
     src/ipc/audio_frame_bridge.cpp
     src/ipc/video_frame_bridge.cpp
+    src/net/phone_mic_server.cpp
 )
 
 set(PSCORDIA_DAEMON_SOURCES
@@ -328,6 +329,7 @@ else()
             src/ipc/ipc_server.cpp
             src/ipc/audio_frame_bridge.cpp
             src/ipc/video_frame_bridge.cpp
+            src/net/phone_mic_server.cpp
             src/platform/ps4_video_capture.cpp
             src/discord/auth_profile.cpp
             src/discord/curl_tls.cpp

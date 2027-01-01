@@ -93,6 +93,16 @@ public:
     void shutdown();
 
     bool readMicFrame48kMono(int16_t* dst960);
+
+    // Phone-mic bridge: when active, readMicFrame48kMono() serves injected phone audio
+    // (48 kHz mono PCM16) instead of the local hardware mic. Producer is the
+    // PhoneMicServer accept thread; consumer is the VoiceEngine mediaLoop — a single
+    // producer/consumer pair, matching the SPSC ring's contract.
+    void setPhoneMicActive(bool active);
+    bool isPhoneMicActive() const { return phoneMicActive_.load(std::memory_order_relaxed); }
+    // Push raw 48 kHz mono PCM16 from the phone. Returns the number of samples accepted.
+    size_t pushPhoneMicPcm48kMono(const int16_t* samples, size_t count);
+
     bool writePlaybackFrame48kStereo(const int16_t* src960Stereo);
     bool writeStreamPlaybackFrame48kStereo(const int16_t* src960Stereo);
     bool writeRawStereoSamples(const int16_t* srcStereo, size_t stereoSampleCount);
@@ -199,6 +209,7 @@ private:
     int16_t lastOutR_ = 0;
     std::atomic<float> inputGain_{1.0f};
     std::atomic<float> outputVolume_{1.0f};
+    std::atomic<bool> phoneMicActive_{false};
 
 #ifndef __PS4__
     const HostAudioMockOps* activeMockOps_ = nullptr;
@@ -234,6 +245,7 @@ private:
 
     // Heap-allocated to keep stack usage minimal under musl/Orbis
     std::unique_ptr<SpscRingBuffer<int16_t, 16384>> micRing_;
+    std::unique_ptr<SpscRingBuffer<int16_t, 16384>> phoneMicRing_;
     std::unique_ptr<SpscRingBuffer<int16_t, 32768>> playbackRing_;
     std::unique_ptr<SpscRingBuffer<int16_t, 32768>> streamPlaybackRing_;
 };

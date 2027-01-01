@@ -67,6 +67,10 @@ On PlayStation 4 (Orbis OS), launching a retail game closes or suspends the prev
 3. **Optional — Enable Background Voice Inside Games (`PSCD00002`):**
    - Enable **GoldHEN FTP Server**, open **`[L3] Settings` -> Background Daemon (`PSCD00002`) -> `[X]`**, and reboot the PS4 once.
    - *(Without `PSCD00002`, PSCordia runs in Embedded Mode straight out of the box with zero `/system` writes.)*
+4. **Optional — Talk Through Your Phone (Phone Mic Bridge):**
+   - The PS4 has no native Bluetooth audio, so AirPods/Bluetooth headsets can't be the PS4 mic. Instead, use your phone as the mic while the PS4 streams — on a single account.
+   - It's **on by default**. When `PSCD00002` starts it logs a URL like `https://<PS4-IP>:8765`. On your phone browser, open that URL (same Wi-Fi), **accept the one-time self-signed certificate warning**, tap **Start talking**, and grant microphone access. Your phone's mic (AirPods included) is now your Discord voice.
+   - Configurable in `config.json` under `phone_mic` (`enabled`, `port`). HTTPS is required because browsers only allow microphone capture on a secure origin; the certificate is generated once and cached under `/data/pscordia`.
 
 ---
 
