@@ -28,6 +28,7 @@
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
+#include <mbedtls/oid.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/sha1.h>
 #include <mbedtls/ssl.h>
@@ -52,6 +53,8 @@ namespace {
 
 constexpr const char* kCertCachePath = "/data/pscordia/phone_mic_cert.pem";
 constexpr const char* kKeyCachePath = "/data/pscordia/phone_mic_key.pem";
+// The IP the cached cert's SAN was built for; regenerate if the LAN IP changes.
+constexpr const char* kCertIpPath = "/data/pscordia/phone_mic_cert_ip.txt";
 
 // Self-contained mic page. Captures the phone mic, resamples to 48 kHz mono PCM16, and
 // streams it over a same-origin WebSocket. No external resources.
@@ -301,7 +304,9 @@ struct PhoneMicServer::Impl {
     }
 
     // Generate a fresh self-signed RSA-2048 cert + key, writing the PEMs to out params.
-    bool generatePem(std::string& outCertPem, std::string& outKeyPem) {
+    // ip4/hasIp supply the LAN IPv4 (4 octets) placed in the Subject Alternative Name.
+    bool generatePem(std::string& outCertPem, std::string& outKeyPem,
+                     const unsigned char* ip4, bool hasIp) {
 #if PSCORDIA_PHONE_MIC_CAN_GEN_CERT
         mbedtls_pk_context key;
         mbedtls_pk_init(&key);
@@ -349,9 +354,35 @@ struct PhoneMicServer::Impl {
                     break;
                 }
 #endif
-                if (mbedtls_x509write_crt_set_validity(&crt, "20240101000000",
-                                                       "20440101000000") != 0) {
+                // iOS/Safari reject non-compliant certs with a HARD error that offers no
+                // "visit anyway" link. Make the cert Apple-compliant: validity <= 398 days,
+                // a Subject Alternative Name carrying the LAN IP, serverAuth EKU, plus key
+                // usage and basic constraints. It is still self-signed, so Safari shows a
+                // "Not Private" warning WITH a working "visit this website" override.
+                if (mbedtls_x509write_crt_set_validity(&crt, "20261201000000",
+                                                       "20271215000000") != 0) {
                     break;
+                }
+                mbedtls_x509write_crt_set_basic_constraints(&crt, 0, -1);
+                mbedtls_x509write_crt_set_key_usage(
+                    &crt, MBEDTLS_X509_KU_DIGITAL_SIGNATURE | MBEDTLS_X509_KU_KEY_ENCIPHERMENT);
+                // Extended Key Usage = id-kp-serverAuth (1.3.6.1.5.5.7.3.1), DER-encoded.
+                {
+                    static const unsigned char kEkuServerAuth[] = {
+                        0x30, 0x0A, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01};
+                    mbedtls_x509write_crt_set_extension(
+                        &crt, MBEDTLS_OID_EXTENDED_KEY_USAGE,
+                        MBEDTLS_OID_SIZE(MBEDTLS_OID_EXTENDED_KEY_USAGE), 0, kEkuServerAuth,
+                        sizeof(kEkuServerAuth));
+                }
+                // Subject Alternative Name = iPAddress: GeneralNames SEQUENCE holding one
+                // [7] IMPLICIT OCTET STRING of 4 bytes. Required by iOS for a usable cert.
+                if (hasIp && ip4) {
+                    const unsigned char san[8] = {0x30, 0x06, 0x87, 0x04,
+                                                  ip4[0], ip4[1], ip4[2], ip4[3]};
+                    mbedtls_x509write_crt_set_extension(
+                        &crt, MBEDTLS_OID_SUBJECT_ALT_NAME,
+                        MBEDTLS_OID_SIZE(MBEDTLS_OID_SUBJECT_ALT_NAME), 0, san, sizeof(san));
                 }
                 unsigned char crtBuf[4096] {};
                 if (mbedtls_x509write_crt_pem(&crt, crtBuf, sizeof(crtBuf),
@@ -369,6 +400,8 @@ struct PhoneMicServer::Impl {
 #else
         (void)outCertPem;
         (void)outKeyPem;
+        (void)ip4;
+        (void)hasIp;
         return false;
 #endif
     }
@@ -398,9 +431,27 @@ bool PhoneMicServer::start(Ps4Audio& audio, uint16_t port) {
         return false;
     }
 
-    // Load a cached cert/key, or generate (and cache) one.
-    bool haveCert = impl_->parsePem(readFileToString(kCertCachePath),
-                                    readFileToString(kKeyCachePath));
+    // Discover our LAN IPv4 first: iOS requires it inside the cert's SAN, so the cert is
+    // bound to the current IP. Parse it to 4 octets for the SAN extension.
+    const std::string ip = discoverLocalIp();
+    unsigned char ip4[4] = {0, 0, 0, 0};
+    bool hasIp = false;
+    if (!ip.empty()) {
+        in_addr parsed {};
+        if (inet_pton(AF_INET, ip.c_str(), &parsed) == 1) {
+            std::memcpy(ip4, &parsed.s_addr, sizeof(ip4));
+            hasIp = true;
+        }
+    }
+
+    // Reuse the cached cert only if it was generated for the current IP; otherwise (or if
+    // no cache / an older incompatible cert exists) regenerate and overwrite it.
+    const std::string cachedIp = readFileToString(kCertIpPath);
+    bool haveCert = false;
+    if (hasIp && !cachedIp.empty() && cachedIp == ip) {
+        haveCert = impl_->parsePem(readFileToString(kCertCachePath),
+                                   readFileToString(kKeyCachePath));
+    }
     if (!haveCert) {
         // Reset any partial parse before regenerating.
         mbedtls_x509_crt_free(&impl_->srvcert);
@@ -410,11 +461,15 @@ bool PhoneMicServer::start(Ps4Audio& audio, uint16_t port) {
 
         std::string certPem;
         std::string keyPem;
-        if (impl_->generatePem(certPem, keyPem) && impl_->parsePem(certPem, keyPem)) {
+        if (impl_->generatePem(certPem, keyPem, ip4, hasIp) &&
+            impl_->parsePem(certPem, keyPem)) {
             writeStringToFile(kCertCachePath, certPem);
             writeStringToFile(kKeyCachePath, keyPem);
+            writeStringToFile(kCertIpPath, ip);
             haveCert = true;
-            PSC_LOG_INFO("PHONEMIC", "Generated self-signed certificate for phone mic");
+            PSC_LOG_INFO("PHONEMIC",
+                         std::string("Generated self-signed certificate for phone mic (ip=") +
+                             (ip.empty() ? std::string("unknown") : ip) + ")");
         }
     }
     if (!haveCert) {
@@ -478,10 +533,9 @@ bool PhoneMicServer::start(Ps4Audio& audio, uint16_t port) {
         return false;
     }
 
-    const std::string ip = discoverLocalIp();
     PSC_LOG_INFO("PHONEMIC", "Phone mic ready -- on your phone browse to https://" +
                                  (ip.empty() ? std::string("<ps4-ip>") : ip) + ":" + portStr +
-                                 " and accept the certificate warning");
+                                 " then tap Show Details -> visit this website to accept the cert");
     return true;
 }
 
